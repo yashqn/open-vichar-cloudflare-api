@@ -43,3 +43,5 @@ Uploaded via `npx cf deploy --secrets-file` (never committed to git):
 - `JWT_ACCESS_SECRET` — 48+ byte random hex signing secret
 - `SMTP_USER` — Gmail address (`vicharopen@gmail.com`)
 - `SMTP_PASS` — 16-character Gmail App Password for `vicharopen@gmail.com`
+- `GOOGLE_CLIENT_ID` — Google Cloud OAuth 2.0 Web Client ID (for Sign in / Sign up with Google)
+- `GOOGLE_CLIENT_SECRET` — Google Cloud OAuth 2.0 Web Client Secret (Redirect URI: `https://open-vichar.pages.dev/api/auth/google/callback`)

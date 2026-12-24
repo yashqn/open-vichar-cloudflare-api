@@ -2,6 +2,7 @@ import { Hono } from "hono";
 import { createAdminRoutes } from "./routes/admin.js";
 import { createAuthRoutes } from "./routes/auth.js";
 import { createFeedRoutes } from "./routes/feeds.js";
+import { createGoogleAuthRoutes } from "./routes/google-auth.js";
 import { createMediaRoutes } from "./routes/media.js";
 import { createNotificationRoutes } from "./routes/notifications.js";
 import { createPostRoutes } from "./routes/posts.js";
@@ -99,7 +100,8 @@ app.get("/health", async (c) => {
   return c.json({ ok: true, runtime: "cloudflare-workers", db: "d1" });
 });
 
-// 3. Domain API route mounts (100% contract parity with test-frontend-next-app)
+// 3. Domain API route mounts (100% contract parity with open-vichar-frontend)
+app.route("/api/auth/google", createGoogleAuthRoutes());
 app.route("/api/auth", createAuthRoutes());
 app.route("/api/posts", createPostRoutes());
 app.route("/api/feeds", createFeedRoutes());

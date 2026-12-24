@@ -35,6 +35,9 @@ export const openVicharApiWorker = defineWorker({
     JWT_ACCESS_SECRET: bindings.secret(),
     SMTP_USER: bindings.secret(),
     SMTP_PASS: bindings.secret(),
+    // Optional Google OAuth 2.0 secrets (`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`) are
+    // attached via `cf workers secrets update --worker open-vichar-api --type secret_text ...`
+    // and read at runtime from `env` without blocking deploys before credentials are provisioned.
   },
 });
 

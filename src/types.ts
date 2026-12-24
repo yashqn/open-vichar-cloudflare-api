@@ -16,6 +16,8 @@ export interface WorkerEnv {
   EMAIL_FROM?: string;
   BREVO_API_KEY?: string;
   RESEND_API_KEY?: string;
+  GOOGLE_CLIENT_ID?: string;
+  GOOGLE_CLIENT_SECRET?: string;
 }
 
 /** Verified JWT payload stored on request context after cookie verification. */
