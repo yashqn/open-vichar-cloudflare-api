@@ -1,0 +1,25 @@
+{
+  "name": "open-vichar-cloudflare-api",
+  "version": "1.0.0",
+  "description": "Open Vichar microblogging API running natively on Cloudflare Workers + D1 + TLS Gmail SMTP",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "cf dev",
+    "deploy": "cf deploy",
+    "typecheck": "tsc --noEmit",
+    "db:migrate:remote": "cf d1 migrations apply vichar-db --remote",
+    "db:migrate:local": "cf d1 migrations apply vichar-db --local"
+  },
+  "dependencies": {
+    "hono": "^4.7.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@cloudflare/vite-plugin": "^2.2.3",
+    "@cloudflare/workers-types": "latest",
+    "cf": "^1.4.0",
+    "typescript": "^5.9.3",
+    "vite": "^8.4.6"
+  }
+}

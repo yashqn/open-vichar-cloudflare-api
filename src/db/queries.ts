@@ -1,0 +1,364 @@
+import type { Permission } from "../security/permissions.js";
+import { extractMentionedUsernames } from "../security/sanitize.js";
+import { base64UrlEncode, generateId } from "../security/crypto.js";
+import type { RoleSummary } from "../types.js";
+
+/** Raw SQL row shape for `users` queries. */
+export interface UserRow {
+  id: string;
+  username: string;
+  username_lower: string;
+  display_name: string;
+  bio: string;
+  dob: string | null;
+  location: string | null;
+  website: string | null;
+  country: string | null;
+  email: string | null;
+  email_lower: string | null;
+  email_verified: number;
+  username_changes_count: number;
+  last_username_changed_at: string | null;
+  pinned_post_id: string | null;
+  notifications_seen_at: string | null;
+  avatar_url: string | null;
+  cover_url: string | null;
+  password_hash: string;
+  is_verified: number;
+  verified_at: string | null;
+  suspended: number;
+  suspended_reason: string | null;
+  followers_count: number;
+  following_count: number;
+  posts_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+/** Joined SQL row shape for posts + author columns. */
+export interface PostJoinedRow {
+  id: string;
+  author_id: string;
+  author_username: string;
+  author_display_name: string;
+  author_avatar_url: string | null;
+  author_is_verified: number;
+  content: string;
+  likes_count: number;
+  comments_count: number;
+  shares_count: number;
+  created_at: string;
+}
+
+/** Joined SQL row shape for comments + author columns. */
+export interface CommentJoinedRow {
+  id: string;
+  post_id: string;
+  parent_comment_id: string | null;
+  parent_author_username: string | null;
+  depth: number;
+  author_id: string;
+  author_username: string;
+  author_display_name: string;
+  author_avatar_url: string | null;
+  author_is_verified: number;
+  content: string;
+  likes_count: number;
+  shares_count: number;
+  created_at: string;
+}
+
+/** Encodes a `(createdAt, id)` tuple into an opaque base64url pagination cursor. */
+export function encodeCursor(createdAt: string, id: string): string {
+  return base64UrlEncode(new TextEncoder().encode(JSON.stringify({ c: createdAt, i: id })));
+}
+
+/** Decodes an opaque pagination cursor, returning `null` if invalid. */
+export function decodeCursor(raw: string | undefined): { createdAt: string; id: string } | null {
+  if (!raw) {
+    return null;
+  }
+  try {
+    const padded = raw.replaceAll("-", "+").replaceAll("_", "/") + "=".repeat((4 - (raw.length % 4)) % 4);
+    const parsed = JSON.parse(atob(padded)) as { c?: unknown; i?: unknown };
+    if (typeof parsed.c === "string" && typeof parsed.i === "string") {
+      return { createdAt: parsed.c, id: parsed.i };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/** Maps a D1 `users` row to the exact `SocialUser` JSON contract expected by the frontend. */
+export function toPublicUser(
+  row: UserRow,
+  isFollowing?: boolean,
+  extras?: {
+    includePrivateEmail?: boolean;
+    repostsCount?: number;
+    repliesCount?: number;
+    likesCount?: number;
+    bookmarksCount?: number;
+    roles?: RoleSummary[];
+    permissions?: Permission[];
+  },
+) {
+  return {
+    id: row.id,
+    username: row.username,
+    displayName: row.display_name,
+    bio: row.bio,
+    dob: row.dob ?? null,
+    location: row.location ?? null,
+    website: row.website ?? null,
+    country: row.country ?? null,
+    ...(extras?.includePrivateEmail
+      ? { email: row.email ?? null, emailVerified: row.email_verified === 1 }
+      : {}),
+    usernameChangesCount: row.username_changes_count ?? 0,
+    lastUsernameChangedAt: row.last_username_changed_at ?? null,
+    pinnedPostId: row.pinned_post_id ?? null,
+    avatarUrl: row.avatar_url ?? null,
+    coverUrl: row.cover_url ?? null,
+    followersCount: row.followers_count,
+    followingCount: row.following_count,
+    postsCount: row.posts_count,
+    ...(extras?.repostsCount !== undefined ? { repostsCount: extras.repostsCount } : {}),
+    ...(extras?.repliesCount !== undefined ? { repliesCount: extras.repliesCount } : {}),
+    ...(extras?.likesCount !== undefined ? { likesCount: extras.likesCount } : {}),
+    ...(extras?.bookmarksCount !== undefined ? { bookmarksCount: extras.bookmarksCount } : {}),
+    ...(extras?.roles !== undefined ? { roles: extras.roles } : {}),
+    ...(extras?.permissions !== undefined ? { permissions: extras.permissions } : {}),
+    isVerified: row.is_verified === 1,
+    verifiedAt: row.is_verified === 1 ? (row.verified_at ?? row.updated_at ?? row.created_at) : null,
+    suspended: row.suspended === 1,
+    suspendedReason: row.suspended_reason ?? null,
+    createdAt: row.created_at,
+    ...(isFollowing !== undefined ? { isFollowing } : {}),
+  };
+}
+
+/** Maps a joined post row + viewer engagement booleans to the exact `SocialPost` JSON contract. */
+export function toPublicPost(
+  row: PostJoinedRow,
+  flags?: { isLiked?: boolean; isShared?: boolean; isBookmarked?: boolean; isPinned?: boolean },
+) {
+  const shared = flags?.isShared ?? false;
+  return {
+    id: row.id,
+    authorId: row.author_id,
+    authorUsername: row.author_username,
+    authorDisplayName: row.author_display_name,
+    authorAvatarUrl: row.author_avatar_url ?? null,
+    authorIsVerified: row.author_is_verified === 1,
+    content: row.content,
+    likesCount: row.likes_count,
+    commentsCount: row.comments_count,
+    sharesCount: row.shares_count,
+    repostsCount: row.shares_count,
+    isLiked: flags?.isLiked ?? false,
+    isShared: shared,
+    isReposted: shared,
+    isBookmarked: flags?.isBookmarked ?? false,
+    ...(flags?.isPinned !== undefined ? { isPinned: flags.isPinned } : {}),
+    createdAt: row.created_at,
+  };
+}
+
+/** Maps a joined comment row + viewer engagement flags to `SocialComment`. */
+export function toPublicComment(
+  row: CommentJoinedRow,
+  flags?: boolean | { isLiked?: boolean; isReposted?: boolean; isBookmarked?: boolean },
+) {
+  const normalized =
+    typeof flags === "boolean"
+      ? { isLiked: flags, isReposted: false, isBookmarked: false }
+      : {
+          isLiked: flags?.isLiked ?? false,
+          isReposted: flags?.isReposted ?? false,
+          isBookmarked: flags?.isBookmarked ?? false,
+        };
+  const sharesCount = row.shares_count ?? 0;
+  return {
+    id: row.id,
+    postId: row.post_id,
+    parentCommentId: row.parent_comment_id ?? null,
+    parentAuthorUsername: row.parent_author_username ?? null,
+    depth: row.depth,
+    authorId: row.author_id,
+    authorUsername: row.author_username,
+    authorDisplayName: row.author_display_name,
+    authorAvatarUrl: row.author_avatar_url ?? null,
+    authorIsVerified: row.author_is_verified === 1,
+    content: row.content,
+    likesCount: row.likes_count,
+    sharesCount,
+    repostsCount: sharesCount,
+    isLiked: normalized.isLiked,
+    isReposted: normalized.isReposted,
+    isBookmarked: normalized.isBookmarked,
+    createdAt: row.created_at,
+  };
+}
+
+/** Hydrates liked/reposted/bookmarked comment ID sets for a batch of replies. */
+export async function loadCommentEngagement(
+  db: D1Database,
+  commentIds: readonly string[],
+  viewerId: string | null,
+): Promise<{
+  likedIds: Set<string>;
+  repostedIds: Set<string>;
+  bookmarkedIds: Set<string>;
+}> {
+  const likedIds = new Set<string>();
+  const repostedIds = new Set<string>();
+  const bookmarkedIds = new Set<string>();
+  if (viewerId === null || commentIds.length === 0) {
+    return { likedIds, repostedIds, bookmarkedIds };
+  }
+  const placeholders = commentIds.map(() => "?").join(", ");
+  const [likesRes, repostsRes, bookmarksRes] = await Promise.all([
+    db
+      .prepare(`SELECT comment_id FROM comment_likes WHERE user_id = ? AND comment_id IN (${placeholders})`)
+      .bind(viewerId, ...commentIds)
+      .all<{ comment_id: string }>(),
+    db
+      .prepare(`SELECT comment_id FROM comment_reposts WHERE user_id = ? AND comment_id IN (${placeholders})`)
+      .bind(viewerId, ...commentIds)
+      .all<{ comment_id: string }>(),
+    db
+      .prepare(
+        `SELECT comment_id FROM comment_bookmarks WHERE user_id = ? AND comment_id IN (${placeholders})`,
+      )
+      .bind(viewerId, ...commentIds)
+      .all<{ comment_id: string }>(),
+  ]);
+  for (const r of likesRes.results) likedIds.add(r.comment_id);
+  for (const r of repostsRes.results) repostedIds.add(r.comment_id);
+  for (const r of bookmarksRes.results) bookmarkedIds.add(r.comment_id);
+  return { likedIds, repostedIds, bookmarkedIds };
+}
+
+/** Shared SQL SELECT projection for joining posts with their live author profile fields. */
+export const POST_JOIN_SELECT = `
+  SELECT p.id, p.author_id, u.username AS author_username, u.display_name AS author_display_name,
+         u.avatar_url AS author_avatar_url, u.is_verified AS author_is_verified,
+         p.content, p.likes_count, p.comments_count, p.shares_count, p.created_at
+  FROM posts p
+  INNER JOIN users u ON u.id = p.author_id
+`;
+
+/** Hydrates liked/reposted/bookmarked post ID sets for a batch of posts in 3 compact queries. */
+export async function loadPostEngagement(
+  db: D1Database,
+  postIds: readonly string[],
+  viewerId: string | null,
+): Promise<{
+  likedIds: Set<string>;
+  sharedIds: Set<string>;
+  bookmarkedIds: Set<string>;
+}> {
+  const likedIds = new Set<string>();
+  const sharedIds = new Set<string>();
+  const bookmarkedIds = new Set<string>();
+  if (viewerId === null || postIds.length === 0) {
+    return { likedIds, sharedIds, bookmarkedIds };
+  }
+  const placeholders = postIds.map(() => "?").join(", ");
+  const [likesRes, sharesRes, bookmarksRes] = await Promise.all([
+    db
+      .prepare(`SELECT post_id FROM likes WHERE user_id = ? AND post_id IN (${placeholders})`)
+      .bind(viewerId, ...postIds)
+      .all<{ post_id: string }>(),
+    db
+      .prepare(`SELECT post_id FROM shares WHERE user_id = ? AND post_id IN (${placeholders})`)
+      .bind(viewerId, ...postIds)
+      .all<{ post_id: string }>(),
+    db
+      .prepare(`SELECT post_id FROM bookmarks WHERE user_id = ? AND post_id IN (${placeholders})`)
+      .bind(viewerId, ...postIds)
+      .all<{ post_id: string }>(),
+  ]);
+  for (const r of likesRes.results) likedIds.add(r.post_id);
+  for (const r of sharesRes.results) sharedIds.add(r.post_id);
+  for (const r of bookmarksRes.results) bookmarkedIds.add(r.post_id);
+  return { likedIds, sharedIds, bookmarkedIds };
+}
+
+/** Creates an activity notification (silently skipped when actor === recipient). */
+export async function createNotification(
+  db: D1Database,
+  params: {
+    recipientId: string;
+    actorId: string;
+    type: "like" | "repost" | "comment" | "reply" | "follow" | "mention";
+    postId?: string | null;
+    commentId?: string | null;
+    postSnippet?: string | null;
+    commentSnippet?: string | null;
+  },
+): Promise<void> {
+  if (params.recipientId === params.actorId) {
+    return;
+  }
+  await db
+    .prepare(
+      `INSERT INTO notifications (id, recipient_id, actor_id, type, post_id, comment_id, post_snippet, comment_snippet, read, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+    )
+    .bind(
+      generateId(),
+      params.recipientId,
+      params.actorId,
+      params.type,
+      params.postId ?? null,
+      params.commentId ?? null,
+      params.postSnippet ? params.postSnippet.slice(0, 140) : null,
+      params.commentSnippet ? params.commentSnippet.slice(0, 140) : null,
+      new Date().toISOString(),
+    )
+    .run();
+}
+
+/** Sends `@mention` notifications for valid usernames tagged inside a post or comment. */
+export async function notifyMentionedUsers(
+  db: D1Database,
+  params: {
+    content: string;
+    actorId: string;
+    postId: string;
+    commentId?: string | null;
+    postSnippet?: string | null;
+    commentSnippet?: string | null;
+    excludeIds?: readonly string[];
+  },
+): Promise<void> {
+  const handles = extractMentionedUsernames(params.content);
+  if (handles.length === 0) {
+    return;
+  }
+  const placeholders = handles.map(() => "?").join(", ");
+  const rows = await db
+    .prepare(`SELECT id FROM users WHERE username_lower IN (${placeholders})`)
+    .bind(...handles)
+    .all<{ id: string }>();
+
+  const excluded = new Set([params.actorId, ...(params.excludeIds ?? [])]);
+  await Promise.all(
+    rows.results
+      .filter((r) => !excluded.has(r.id))
+      .map((r) =>
+        createNotification(db, {
+          recipientId: r.id,
+          actorId: params.actorId,
+          type: "mention",
+          postId: params.postId,
+          commentId: params.commentId ?? null,
+          postSnippet: params.postSnippet ?? null,
+          commentSnippet: params.commentSnippet ?? null,
+        }),
+      ),
+  );
+}
