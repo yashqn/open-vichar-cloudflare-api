@@ -23,7 +23,7 @@ export const openVicharApiWorker = defineWorker({
       name: "vichar-db",
     }),
     CORS_ORIGIN: bindings.text(
-      "https://open-vichar.vichar-app.workers.dev,https://vichar.vichar-app.workers.dev",
+      "https://open-vichar.pages.dev,https://open-vichar.vichar-app.workers.dev",
     ),
     COOKIE_SAME_SITE: bindings.text("strict"),
     ADMIN_USERNAMES: bindings.text("yash"),
