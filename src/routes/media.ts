@@ -12,7 +12,18 @@ function extractMediaId(url: string | null | undefined): string | null {
   return match?.[1] ?? null;
 }
 
-/** Registers profile avatar/cover upload & removal routes plus public immutable media delivery. */
+function r2MediaKey(mediaId: string): string {
+  return `media/${mediaId}`;
+}
+
+/**
+ * Registers profile avatar/cover upload & removal routes plus public immutable media delivery.
+ *
+ * Dual-mode storage:
+ * - When Cloudflare R2 (`env.MEDIA_BUCKET`) is bound, new uploads write to R2 and reads serve
+ *   directly from R2 with automatic fallback to D1 `media` rows for zero-downtime migration.
+ * - When R2 is not yet enabled on the account, uploads store cleanly in D1 `media`.
+ */
 export function createMediaRoutes(): Hono<AppBindings> {
   const app = new Hono<AppBindings>();
 
@@ -56,11 +67,19 @@ export function createMediaRoutes(): Hono<AppBindings> {
 
       const mediaId = generateId();
       const nowIso = new Date().toISOString();
-      await c.env.DB.prepare(
-        "INSERT INTO media (id, owner_id, kind, content_type, size, data, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-      )
-        .bind(mediaId, authUser.id, kind, contentType, bytes.byteLength, bytes, nowIso)
-        .run();
+
+      if (c.env.MEDIA_BUCKET !== undefined) {
+        await c.env.MEDIA_BUCKET.put(r2MediaKey(mediaId), bytes, {
+          httpMetadata: { contentType },
+          customMetadata: { ownerId: authUser.id, kind, uploadedAt: nowIso },
+        });
+      } else {
+        await c.env.DB.prepare(
+          "INSERT INTO media (id, owner_id, kind, content_type, size, data, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+          .bind(mediaId, authUser.id, kind, contentType, bytes.byteLength, bytes, nowIso)
+          .run();
+      }
 
       const nextUrl = `/api/media/${mediaId}`;
       const previousId = extractMediaId(kind === "avatar" ? existing.avatar_url : existing.cover_url);
@@ -70,6 +89,9 @@ export function createMediaRoutes(): Hono<AppBindings> {
         .run();
 
       if (previousId !== null) {
+        if (c.env.MEDIA_BUCKET !== undefined) {
+          await c.env.MEDIA_BUCKET.delete(r2MediaKey(previousId)).catch(() => undefined);
+        }
         await c.env.DB.prepare("DELETE FROM media WHERE id = ? AND owner_id = ?")
           .bind(previousId, authUser.id)
           .run();
@@ -103,6 +125,9 @@ export function createMediaRoutes(): Hono<AppBindings> {
         .run();
 
       if (previousId !== null) {
+        if (c.env.MEDIA_BUCKET !== undefined) {
+          await c.env.MEDIA_BUCKET.delete(r2MediaKey(previousId)).catch(() => undefined);
+        }
         await c.env.DB.prepare("DELETE FROM media WHERE id = ? AND owner_id = ?")
           .bind(previousId, authUser.id)
           .run();
@@ -125,9 +150,28 @@ export function createMediaRoutes(): Hono<AppBindings> {
   registerUpload("avatar");
   registerUpload("cover");
 
-  // Immutable binary image delivery with nosniff security header.
+  // Immutable binary image delivery (R2 first when bound, transparent fallback to D1).
   app.get("/media/:id", async (c) => {
     const id = c.req.param("id");
+    if (!/^[a-fA-F0-9]{24}$/.test(id)) {
+      return c.json({ error: "Image not found." }, 404);
+    }
+
+    if (c.env.MEDIA_BUCKET !== undefined) {
+      const object = await c.env.MEDIA_BUCKET.get(r2MediaKey(id));
+      if (object !== null) {
+        return new Response(object.body, {
+          status: 200,
+          headers: {
+            "Content-Type": object.httpMetadata?.contentType ?? "application/octet-stream",
+            "X-Content-Type-Options": "nosniff",
+            "Cross-Origin-Resource-Policy": "same-origin",
+            "Cache-Control": "public, max-age=31536000, immutable",
+          },
+        });
+      }
+    }
+
     const row = await c.env.DB.prepare("SELECT content_type, data FROM media WHERE id = ?")
       .bind(id)
       .first<{ content_type: string; data: number[] | ArrayBuffer | Uint8Array }>();

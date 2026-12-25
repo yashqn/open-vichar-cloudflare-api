@@ -173,6 +173,7 @@ export const registerBodySchema = z
       .union([z.literal(""), emailSchema])
       .transform((val) => (val === "" ? undefined : val))
       .optional(),
+    turnstileToken: z.string().trim().max(2048).optional(),
   })
   .strict();
 
@@ -180,12 +181,18 @@ export const loginBodySchema = z
   .object({
     username: usernameSchema,
     password: z.string().min(1, "Password is required.").max(128),
+    turnstileToken: z.string().trim().max(2048).optional(),
   })
   .strict();
 
 export const requestEmailVerificationBodySchema = z.object({ email: emailSchema }).strict();
 export const verifyEmailBodySchema = z.object({ code: sixDigitCodeSchema }).strict();
-export const forgotPasswordBodySchema = z.object({ email: emailSchema }).strict();
+export const forgotPasswordBodySchema = z
+  .object({
+    email: emailSchema,
+    turnstileToken: z.string().trim().max(2048).optional(),
+  })
+  .strict();
 export const resetPasswordBodySchema = z
   .object({
     email: emailSchema,

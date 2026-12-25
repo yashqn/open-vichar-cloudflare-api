@@ -38,6 +38,7 @@ import {
   sendTransactionalEmail,
 } from "../security/smtp-gmail.js";
 import { detectCountryFromRequest } from "../security/geo.js";
+import { getTurnstilePublicStatus, verifyTurnstileToken } from "../security/turnstile.js";
 import type { AppBindings } from "../types.js";
 
 /** 6-digit OTP lifetime (15 minutes) and maximum failed attempts before automatic lockout. */
@@ -95,6 +96,10 @@ export function createAuthRoutes(): Hono<AppBindings> {
     return c.json({ configured: mode !== "log", mode });
   });
 
+  app.get("/turnstile/status", (c) => {
+    return c.json(getTurnstilePublicStatus(c.env));
+  });
+
   app.post("/register", async (c) => {
     if (!(await enforceRateLimit(c, "auth:register", 10, 60))) {
       return c.json({ error: "Too many registration attempts. Please try again in a minute." }, 429);
@@ -107,6 +112,11 @@ export function createAuthRoutes(): Hono<AppBindings> {
         { error: "Validation failed.", details: parsed.error.issues.map((i) => i.message) },
         400,
       );
+    }
+
+    const turnstile = await verifyTurnstileToken(c, parsed.data.turnstileToken, "signup");
+    if (!turnstile.ok) {
+      return c.json({ error: turnstile.error }, 403);
     }
 
     const { username, password, email } = parsed.data;
@@ -240,6 +250,11 @@ export function createAuthRoutes(): Hono<AppBindings> {
         { error: "Validation failed.", details: parsed.error.issues.map((i) => i.message) },
         400,
       );
+    }
+
+    const turnstile = await verifyTurnstileToken(c, parsed.data.turnstileToken, "login");
+    if (!turnstile.ok) {
+      return c.json({ error: turnstile.error }, 403);
     }
 
     const user = await c.env.DB.prepare("SELECT * FROM users WHERE username_lower = ?")
@@ -595,6 +610,11 @@ export function createAuthRoutes(): Hono<AppBindings> {
         { error: "Validation failed.", details: parsed.error.issues.map((i) => i.message) },
         400,
       );
+    }
+
+    const turnstile = await verifyTurnstileToken(c, parsed.data.turnstileToken, "forgot-password");
+    if (!turnstile.ok) {
+      return c.json({ error: turnstile.error }, 403);
     }
 
     const emailLower = parsed.data.email;

@@ -16,7 +16,21 @@ function escapeLike(raw: string): string {
   return raw.replace(/[\\%_]/g, "\\$&");
 }
 
-/** Registers global profile and multi-word post search (`GET /api/search`). */
+/**
+ * Builds a safe SQLite FTS5 `MATCH` prefix query from search words (e.g. `"open"* AND "vichar"*`).
+ * Returns `null` if no alphanumeric/Unicode tokens are present so the caller falls back to LIKE.
+ */
+function buildFtsMatchQuery(words: readonly string[]): string | null {
+  const tokens = words
+    .map((word) => word.replace(/[^\p{L}\p{N}_]+/gu, "").trim())
+    .filter((token) => token.length >= 2);
+  if (tokens.length === 0) {
+    return null;
+  }
+  return tokens.map((token) => `"${token}"*`).join(" AND ");
+}
+
+/** Registers global profile and indexed FTS5 multi-word post search (`GET /api/search`). */
 export function createSearchRoutes(): Hono<AppBindings> {
   const app = new Hono<AppBindings>();
 
@@ -66,24 +80,53 @@ export function createSearchRoutes(): Hono<AppBindings> {
         .slice(0, 6);
 
       if (words.length > 0) {
-        const clauses = words.map(() => "LOWER(p.content) LIKE ? ESCAPE '\\'").join(" AND ");
-        const binds: unknown[] = words.map((w) => `%${escapeLike(w)}%`);
-        binds.push(limit);
-        const rowsRes = await c.env.DB.prepare(
-          `${POST_JOIN_SELECT} WHERE ${clauses} ORDER BY p.created_at DESC, p.id DESC LIMIT ?`,
-        )
-          .bind(...binds)
-          .all<PostJoinedRow>();
+        let matchedRows: PostJoinedRow[] = [];
+        const ftsQuery = buildFtsMatchQuery(words);
+
+        if (ftsQuery !== null) {
+          try {
+            const ftsRes = await c.env.DB.prepare(
+              `SELECT p.id, p.author_id, u.username AS author_username, u.display_name AS author_display_name,
+                      u.avatar_url AS author_avatar_url, u.is_verified AS author_is_verified,
+                      p.content, p.likes_count, p.comments_count, p.shares_count,
+                      p.quoted_post_id, p.quoted_comment_id, p.created_at
+               FROM posts_fts
+               INNER JOIN posts p ON p.id = posts_fts.post_id
+               INNER JOIN users u ON u.id = p.author_id
+               WHERE posts_fts MATCH ?
+               ORDER BY p.engagement_score DESC, p.created_at DESC, p.id DESC
+               LIMIT ?`,
+            )
+              .bind(ftsQuery, limit)
+              .all<PostJoinedRow>();
+            matchedRows = ftsRes.results;
+          } catch {
+            matchedRows = [];
+          }
+        }
+
+        // Fall back to escaped LIKE for substring/symbol queries or empty FTS matches.
+        if (matchedRows.length === 0) {
+          const clauses = words.map(() => "LOWER(p.content) LIKE ? ESCAPE '\\'").join(" AND ");
+          const binds: unknown[] = words.map((w) => `%${escapeLike(w)}%`);
+          binds.push(limit);
+          const rowsRes = await c.env.DB.prepare(
+            `${POST_JOIN_SELECT} WHERE ${clauses} ORDER BY p.engagement_score DESC, p.created_at DESC, p.id DESC LIMIT ?`,
+          )
+            .bind(...binds)
+            .all<PostJoinedRow>();
+          matchedRows = rowsRes.results;
+        }
 
         const [eng, quotedMap] = await Promise.all([
           loadPostEngagement(
             c.env.DB,
-            rowsRes.results.map((r) => r.id),
+            matchedRows.map((r) => r.id),
             viewerId,
           ),
-          loadQuotedPostsMap(c.env.DB, rowsRes.results),
+          loadQuotedPostsMap(c.env.DB, matchedRows),
         ]);
-        posts = rowsRes.results.map((row) =>
+        posts = matchedRows.map((row) =>
           toPublicPost(row, {
             isLiked: eng.likedIds.has(row.id),
             isShared: eng.sharedIds.has(row.id),

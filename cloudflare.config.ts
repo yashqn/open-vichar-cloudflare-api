@@ -32,12 +32,16 @@ export const openVicharApiWorker = defineWorker({
     EMAIL_FROM: bindings.text("Open Vichar <acemnsky@gmail.com>"),
     ACCESS_TOKEN_TTL_SECONDS: bindings.text("900"),
     REFRESH_TOKEN_TTL_SECONDS: bindings.text("604800"),
+    TURNSTILE_SITEKEY: bindings.text("0x4AAAAAAHBHGGXbYjfk49A5"),
+    TURNSTILE_HOSTNAMES: bindings.text(
+      "open-vichar.pages.dev,open-vichar.vichar-app.workers.dev,open-vichar-admin.pages.dev,open-vichar-admin.vichar-app.workers.dev",
+    ),
     JWT_ACCESS_SECRET: bindings.secret(),
     SMTP_USER: bindings.secret(),
     SMTP_PASS: bindings.secret(),
-    // Optional Google OAuth 2.0 secrets (`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`) are
-    // attached via `cf workers secrets update --worker open-vichar-api --type secret_text ...`
-    // and read at runtime from `env` without blocking deploys before credentials are provisioned.
+    // Optional Google OAuth 2.0 secrets (`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`) and
+    // Cloudflare Turnstile secret (`TURNSTILE_SECRET`) are attached via `cf workers secrets update`
+    // and read from `env` at runtime.
   },
 });
 

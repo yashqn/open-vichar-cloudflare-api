@@ -91,8 +91,9 @@ export function createFeedRoutes(): Hono<AppBindings> {
     const limit = Math.min(Math.max(Number.parseInt(c.req.query("limit") ?? "20", 10) || 20, 1), 50);
     const offset = Math.max(Number.parseInt(c.req.query("offset") ?? "0", 10) || 0, 0);
 
+    // Uses precomputed `engagement_score` + `idx_posts_engagement` index for fast ranked queries.
     const sql = `${POST_JOIN_SELECT}
-      ORDER BY (p.likes_count + p.shares_count * 2 + p.comments_count * 2) DESC, p.created_at DESC, p.id DESC
+      ORDER BY p.engagement_score DESC, p.created_at DESC, p.id DESC
       LIMIT ? OFFSET ?`;
     const rowsRes = await c.env.DB.prepare(sql).bind(limit + 1, offset).all<PostJoinedRow>();
     const hasMore = rowsRes.results.length > limit;

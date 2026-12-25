@@ -1,8 +1,10 @@
 import type { Permission } from "./security/permissions.js";
 
-/** Cloudflare Worker environment bindings and secrets for `vichar-api`. */
+/** Cloudflare Worker environment bindings and secrets for `open-vichar-api`. */
 export interface WorkerEnv {
   DB: D1Database;
+  /** Optional Cloudflare R2 bucket for binary avatar/cover media (falls back cleanly to D1). */
+  MEDIA_BUCKET?: R2Bucket;
   CORS_ORIGIN?: string;
   COOKIE_SAME_SITE?: string;
   ADMIN_USERNAMES?: string;
@@ -18,6 +20,10 @@ export interface WorkerEnv {
   RESEND_API_KEY?: string;
   GOOGLE_CLIENT_ID?: string;
   GOOGLE_CLIENT_SECRET?: string;
+  /** Cloudflare Turnstile public sitekey, secret key, and allowed production hostnames. */
+  TURNSTILE_SITEKEY?: string;
+  TURNSTILE_SECRET?: string;
+  TURNSTILE_HOSTNAMES?: string;
 }
 
 /** Verified JWT payload stored on request context after cookie verification. */
