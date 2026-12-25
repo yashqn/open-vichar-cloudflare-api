@@ -29,7 +29,7 @@ export const openVicharApiWorker = defineWorker({
     ADMIN_USERNAMES: bindings.text("yash"),
     SMTP_HOST: bindings.text("smtp.gmail.com"),
     SMTP_PORT: bindings.text("465"),
-    EMAIL_FROM: bindings.text("Open Vichar <vicharopen@gmail.com>"),
+    EMAIL_FROM: bindings.text("Open Vichar <acemnsky@gmail.com>"),
     ACCESS_TOKEN_TTL_SECONDS: bindings.text("900"),
     REFRESH_TOKEN_TTL_SECONDS: bindings.text("604800"),
     JWT_ACCESS_SECRET: bindings.secret(),
