@@ -28,9 +28,9 @@ When attaching a custom domain on a Cloudflare Zone (Free plan includes 1 Rate L
    - Expression: `(starts_with(http.request.uri.path, "/api/") and http.request.method in {"POST" "PUT" "PATCH" "DELETE"} and not http.request.headers["origin"][0] in {"https://open-vichar.pages.dev" "https://open-vichar-admin.pages.dev"})`
    - Action: `Managed Challenge` or `Block`.
 
-## 4. Cloudflare R2 Media Storage Activation
-`src/routes/media.ts` already implements dual-mode R2 + D1 storage (`env.MEDIA_BUCKET?: R2Bucket`):
-1. Enable R2 Free Tier (10 GB, \$0 egress) once in **Cloudflare Dashboard → R2 Object Storage**.
-2. Create bucket: `npx cf r2 buckets create open-vichar-media`.
-3. Add `MEDIA_BUCKET: bindings.r2({ bucketName: "open-vichar-media" })` to `cloudflare.config.ts` and redeploy `open-vichar-api`.
-   New avatar/cover uploads automatically write to R2 while existing D1 media rows keep serving with zero downtime.
+## 4. Cloudflare R2 Media Storage (Active)
+- **Bucket**: `open-vichar-media` (`APAC`, Standard storage class), bound as `env.MEDIA_BUCKET` in `cloudflare.config.ts`.
+- **Dual-Mode Storage (`src/routes/media.ts`)**:
+  - New avatar and cover uploads write directly to R2 under `media/<id>` with validated content types (`image/png`, `image/jpeg`, `image/webp`) and 2 MiB size caps.
+  - `GET /api/media/:id` serves directly from R2 (`Cache-Control: public, max-age=31536000, immutable`) with transparent fallback to legacy D1 `media` rows for zero-downtime compatibility.
+  - Replacing or removing an avatar/cover cleans up the previous object from both R2 and D1.

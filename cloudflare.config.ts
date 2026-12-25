@@ -3,8 +3,8 @@ import * as entrypoint from "./src/index.ts" with { type: "cf-worker" };
 
 /**
  * Cloudflare Worker configuration for the Open Vichar native backend API (`open-vichar-api`).
- * Bound to Cloudflare D1 (`vichar-db`, APAC) with Workers Logs, 5% sampled Traces,
- * and Issues enabled per production observability best practices.
+ * Bound to Cloudflare D1 (`vichar-db`, APAC) and Cloudflare R2 (`open-vichar-media`, APAC)
+ * with Workers Logs, 5% sampled Traces, and Issues enabled per production observability best practices.
  */
 export const openVicharApiWorker = defineWorker({
   name: "open-vichar-api",
@@ -21,6 +21,9 @@ export const openVicharApiWorker = defineWorker({
     DB: bindings.d1({
       id: "01988e14-516f-469a-8ba7-a8bd92fa6b8b",
       name: "vichar-db",
+    }),
+    MEDIA_BUCKET: bindings.r2({
+      name: "open-vichar-media",
     }),
     CORS_ORIGIN: bindings.text(
       "https://open-vichar.pages.dev,https://open-vichar.vichar-app.workers.dev,https://open-vichar-admin.pages.dev,https://open-vichar-admin.vichar-app.workers.dev",
