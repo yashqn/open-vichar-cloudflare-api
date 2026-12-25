@@ -3,6 +3,7 @@ import {
   decodeCursor,
   encodeCursor,
   loadPostEngagement,
+  loadQuotedPostsMap,
   POST_JOIN_SELECT,
   toPublicPost,
   type PostJoinedRow,
@@ -10,18 +11,22 @@ import {
 import { optionalAuth, requireAuth } from "../security/auth-middleware.js";
 import type { AppBindings } from "../types.js";
 
-/** Hydrates engagement flags across a list of joined post rows. */
+/** Hydrates engagement flags and embedded quoted posts across a list of joined post rows. */
 async function hydrateFeedPosts(db: D1Database, rows: readonly PostJoinedRow[], viewerId: string | null) {
-  const eng = await loadPostEngagement(
-    db,
-    rows.map((r) => r.id),
-    viewerId,
-  );
+  const [eng, quotedMap] = await Promise.all([
+    loadPostEngagement(
+      db,
+      rows.map((r) => r.id),
+      viewerId,
+    ),
+    loadQuotedPostsMap(db, rows),
+  ]);
   return rows.map((row) =>
     toPublicPost(row, {
       isLiked: eng.likedIds.has(row.id),
       isShared: eng.sharedIds.has(row.id),
       isBookmarked: eng.bookmarkedIds.has(row.id),
+      quotedPost: quotedMap.get(row.id) ?? null,
     }),
   );
 }

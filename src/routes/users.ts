@@ -4,6 +4,7 @@ import {
   decodeCursor,
   encodeCursor,
   loadPostEngagement,
+  loadQuotedPostsMap,
   POST_JOIN_SELECT,
   toPublicPost,
   toPublicUser,
@@ -264,7 +265,8 @@ export function createUserRoutes(): Hono<AppBindings> {
     let sql = `
       SELECT p.id, p.author_id, u.username AS author_username, u.display_name AS author_display_name,
              u.avatar_url AS author_avatar_url, u.is_verified AS author_is_verified,
-             p.content, p.likes_count, p.comments_count, p.shares_count, p.created_at,
+             p.content, p.likes_count, p.comments_count, p.shares_count,
+             p.quoted_post_id, p.quoted_comment_id, p.created_at,
              rel.created_at AS rel_created_at
       FROM ${table} rel
       INNER JOIN posts p ON p.id = rel.post_id
@@ -283,11 +285,14 @@ export function createUserRoutes(): Hono<AppBindings> {
       .all<PostJoinedRow & { rel_created_at: string }>();
     const hasMore = rowsRes.results.length > limit;
     const page = hasMore ? rowsRes.results.slice(0, limit) : rowsRes.results;
-    const eng = await loadPostEngagement(
-      c.env.DB,
-      page.map((r) => r.id),
-      authUser.id,
-    );
+    const [eng, quotedMap] = await Promise.all([
+      loadPostEngagement(
+        c.env.DB,
+        page.map((r) => r.id),
+        authUser.id,
+      ),
+      loadQuotedPostsMap(c.env.DB, page),
+    ]);
     const last = page[page.length - 1];
     return c.json({
       posts: page.map((row) =>
@@ -295,6 +300,7 @@ export function createUserRoutes(): Hono<AppBindings> {
           isLiked: eng.likedIds.has(row.id),
           isShared: eng.sharedIds.has(row.id),
           isBookmarked: eng.bookmarkedIds.has(row.id),
+          quotedPost: quotedMap.get(row.id) ?? null,
         }),
       ),
       nextCursor: hasMore && last ? encodeCursor(last.rel_created_at, last.id) : null,
@@ -475,11 +481,14 @@ export function createUserRoutes(): Hono<AppBindings> {
     const rest = hasMore ? rowsRes.results.slice(0, limit) : rowsRes.results;
     const combined = pinnedRow ? [pinnedRow, ...rest] : rest;
 
-    const eng = await loadPostEngagement(
-      c.env.DB,
-      combined.map((r) => r.id),
-      viewerId,
-    );
+    const [eng, quotedMap] = await Promise.all([
+      loadPostEngagement(
+        c.env.DB,
+        combined.map((r) => r.id),
+        viewerId,
+      ),
+      loadQuotedPostsMap(c.env.DB, combined),
+    ]);
     const last = rest[rest.length - 1];
 
     return c.json({
@@ -489,6 +498,7 @@ export function createUserRoutes(): Hono<AppBindings> {
           isShared: eng.sharedIds.has(row.id),
           isBookmarked: eng.bookmarkedIds.has(row.id),
           isPinned: user.pinned_post_id === row.id,
+          quotedPost: quotedMap.get(row.id) ?? null,
         }),
       ),
       nextCursor: hasMore && last ? encodeCursor(last.created_at, last.id) : null,
@@ -513,7 +523,8 @@ export function createUserRoutes(): Hono<AppBindings> {
     let sql = `
       SELECT p.id, p.author_id, u.username AS author_username, u.display_name AS author_display_name,
              u.avatar_url AS author_avatar_url, u.is_verified AS author_is_verified,
-             p.content, p.likes_count, p.comments_count, p.shares_count, p.created_at,
+             p.content, p.likes_count, p.comments_count, p.shares_count,
+             p.quoted_post_id, p.quoted_comment_id, p.created_at,
              s.created_at AS reposted_at
       FROM shares s
       INNER JOIN posts p ON p.id = s.post_id
@@ -532,11 +543,14 @@ export function createUserRoutes(): Hono<AppBindings> {
       .all<PostJoinedRow & { reposted_at: string }>();
     const hasMore = rowsRes.results.length > limit;
     const page = hasMore ? rowsRes.results.slice(0, limit) : rowsRes.results;
-    const eng = await loadPostEngagement(
-      c.env.DB,
-      page.map((r) => r.id),
-      viewerId,
-    );
+    const [eng, quotedMap] = await Promise.all([
+      loadPostEngagement(
+        c.env.DB,
+        page.map((r) => r.id),
+        viewerId,
+      ),
+      loadQuotedPostsMap(c.env.DB, page),
+    ]);
     const last = page[page.length - 1];
 
     return c.json({
@@ -548,6 +562,7 @@ export function createUserRoutes(): Hono<AppBindings> {
           isLiked: eng.likedIds.has(row.id),
           isShared: eng.sharedIds.has(row.id),
           isBookmarked: eng.bookmarkedIds.has(row.id),
+          quotedPost: quotedMap.get(row.id) ?? null,
         }),
       })),
       nextCursor: hasMore && last ? encodeCursor(last.reposted_at, last.id) : null,

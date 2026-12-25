@@ -47,7 +47,23 @@ export interface PostJoinedRow {
   likes_count: number;
   comments_count: number;
   shares_count: number;
+  quoted_post_id?: string | null;
+  quoted_comment_id?: string | null;
   created_at: string;
+}
+
+/** Embedded quoted post or reply card returned inside a quoting post. */
+export interface PublicQuotedPost {
+  id: string;
+  kind: "post" | "reply";
+  postId: string;
+  authorId: string;
+  authorUsername: string;
+  authorDisplayName: string;
+  authorAvatarUrl: string | null;
+  authorIsVerified: boolean;
+  content: string;
+  createdAt: string;
 }
 
 /** Joined SQL row shape for comments + author columns. */
@@ -139,10 +155,16 @@ export function toPublicUser(
   };
 }
 
-/** Maps a joined post row + viewer engagement booleans to the exact `SocialPost` JSON contract. */
+/** Maps a joined post row + viewer engagement booleans + optional quoted target to `SocialPost`. */
 export function toPublicPost(
   row: PostJoinedRow,
-  flags?: { isLiked?: boolean; isShared?: boolean; isBookmarked?: boolean; isPinned?: boolean },
+  flags?: {
+    isLiked?: boolean;
+    isShared?: boolean;
+    isBookmarked?: boolean;
+    isPinned?: boolean;
+    quotedPost?: PublicQuotedPost | null;
+  },
 ) {
   const shared = flags?.isShared ?? false;
   return {
@@ -162,6 +184,7 @@ export function toPublicPost(
     isReposted: shared,
     isBookmarked: flags?.isBookmarked ?? false,
     ...(flags?.isPinned !== undefined ? { isPinned: flags.isPinned } : {}),
+    ...(flags?.quotedPost !== undefined ? { quotedPost: flags.quotedPost } : {}),
     createdAt: row.created_at,
   };
 }
@@ -245,10 +268,134 @@ export async function loadCommentEngagement(
 export const POST_JOIN_SELECT = `
   SELECT p.id, p.author_id, u.username AS author_username, u.display_name AS author_display_name,
          u.avatar_url AS author_avatar_url, u.is_verified AS author_is_verified,
-         p.content, p.likes_count, p.comments_count, p.shares_count, p.created_at
+         p.content, p.likes_count, p.comments_count, p.shares_count,
+         p.quoted_post_id, p.quoted_comment_id, p.created_at
   FROM posts p
   INNER JOIN users u ON u.id = p.author_id
 `;
+
+/**
+ * Batch-hydrates embedded quoted posts and quoted replies for a page of post rows
+ * in at most 2 SQL queries (zero N+1 lookups).
+ */
+export async function loadQuotedPostsMap(
+  db: D1Database,
+  rows: readonly PostJoinedRow[],
+): Promise<Map<string, PublicQuotedPost>> {
+  const result = new Map<string, PublicQuotedPost>();
+  const quotedPostIds = Array.from(
+    new Set(rows.map((r) => r.quoted_post_id).filter((id): id is string => Boolean(id))),
+  );
+  const quotedCommentIds = Array.from(
+    new Set(rows.map((r) => r.quoted_comment_id).filter((id): id is string => Boolean(id))),
+  );
+
+  if (quotedPostIds.length === 0 && quotedCommentIds.length === 0) {
+    return result;
+  }
+
+  const postsById = new Map<string, PublicQuotedPost>();
+  const commentsById = new Map<string, PublicQuotedPost>();
+
+  const queries: Promise<void>[] = [];
+  if (quotedPostIds.length > 0) {
+    const ph = quotedPostIds.map(() => "?").join(", ");
+    queries.push(
+      db
+        .prepare(
+          `SELECT p.id, p.author_id, u.username AS author_username, u.display_name AS author_display_name,
+                  u.avatar_url AS author_avatar_url, u.is_verified AS author_is_verified,
+                  p.content, p.created_at
+           FROM posts p
+           INNER JOIN users u ON u.id = p.author_id
+           WHERE p.id IN (${ph})`,
+        )
+        .bind(...quotedPostIds)
+        .all<{
+          id: string;
+          author_id: string;
+          author_username: string;
+          author_display_name: string;
+          author_avatar_url: string | null;
+          author_is_verified: number;
+          content: string;
+          created_at: string;
+        }>()
+        .then((res) => {
+          for (const q of res.results) {
+            postsById.set(q.id, {
+              id: q.id,
+              kind: "post",
+              postId: q.id,
+              authorId: q.author_id,
+              authorUsername: q.author_username,
+              authorDisplayName: q.author_display_name,
+              authorAvatarUrl: q.author_avatar_url ?? null,
+              authorIsVerified: q.author_is_verified === 1,
+              content: q.content,
+              createdAt: q.created_at,
+            });
+          }
+        }),
+    );
+  }
+
+  if (quotedCommentIds.length > 0) {
+    const ph = quotedCommentIds.map(() => "?").join(", ");
+    queries.push(
+      db
+        .prepare(
+          `SELECT cm.id, cm.post_id, cm.author_id, u.username AS author_username,
+                  u.display_name AS author_display_name, u.avatar_url AS author_avatar_url,
+                  u.is_verified AS author_is_verified, cm.content, cm.created_at
+           FROM comments cm
+           INNER JOIN users u ON u.id = cm.author_id
+           WHERE cm.id IN (${ph})`,
+        )
+        .bind(...quotedCommentIds)
+        .all<{
+          id: string;
+          post_id: string;
+          author_id: string;
+          author_username: string;
+          author_display_name: string;
+          author_avatar_url: string | null;
+          author_is_verified: number;
+          content: string;
+          created_at: string;
+        }>()
+        .then((res) => {
+          for (const q of res.results) {
+            commentsById.set(q.id, {
+              id: q.id,
+              kind: "reply",
+              postId: q.post_id,
+              authorId: q.author_id,
+              authorUsername: q.author_username,
+              authorDisplayName: q.author_display_name,
+              authorAvatarUrl: q.author_avatar_url ?? null,
+              authorIsVerified: q.author_is_verified === 1,
+              content: q.content,
+              createdAt: q.created_at,
+            });
+          }
+        }),
+    );
+  }
+
+  await Promise.all(queries);
+
+  for (const row of rows) {
+    if (row.quoted_post_id) {
+      const target = postsById.get(row.quoted_post_id);
+      if (target) result.set(row.id, target);
+    } else if (row.quoted_comment_id) {
+      const target = commentsById.get(row.quoted_comment_id);
+      if (target) result.set(row.id, target);
+    }
+  }
+  return result;
+}
 
 /** Hydrates liked/reposted/bookmarked post ID sets for a batch of posts in 3 compact queries. */
 export async function loadPostEngagement(

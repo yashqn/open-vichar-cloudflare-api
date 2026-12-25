@@ -5,6 +5,7 @@ import {
   encodeCursor,
   loadCommentEngagement,
   loadPostEngagement,
+  loadQuotedPostsMap,
   notifyMentionedUsers,
   POST_JOIN_SELECT,
   toPublicComment,
@@ -27,7 +28,7 @@ import {
 } from "../security/sanitize.js";
 import type { AppBindings } from "../types.js";
 
-/** Loads a single hydrated post with author fields and viewer engagement flags. */
+/** Loads a single hydrated post with author fields, quoted target, and viewer engagement flags. */
 async function loadHydratedPost(db: D1Database, postId: string, viewerId: string | null) {
   const row = await db
     .prepare(`${POST_JOIN_SELECT} WHERE p.id = ?`)
@@ -36,11 +37,15 @@ async function loadHydratedPost(db: D1Database, postId: string, viewerId: string
   if (row === null) {
     return null;
   }
-  const eng = await loadPostEngagement(db, [row.id], viewerId);
+  const [eng, quotedMap] = await Promise.all([
+    loadPostEngagement(db, [row.id], viewerId),
+    loadQuotedPostsMap(db, [row]),
+  ]);
   return toPublicPost(row, {
     isLiked: eng.likedIds.has(row.id),
     isShared: eng.sharedIds.has(row.id),
     isBookmarked: eng.bookmarkedIds.has(row.id),
+    quotedPost: quotedMap.get(row.id) ?? null,
   });
 }
 
@@ -61,21 +66,73 @@ export function createPostRoutes(): Hono<AppBindings> {
     const authUser = c.get("authUser")!;
     const postId = generateId();
     const nowIso = new Date().toISOString();
+    const quotedPostId = parsed.data.quotedPostId ?? null;
+    const quotedCommentId = parsed.data.quotedCommentId ?? null;
+
+    let quotedAuthorId: string | null = null;
+    let quotedTargetSnippet: string | null = null;
+
+    if (quotedPostId !== null) {
+      const targetPost = await c.env.DB.prepare("SELECT id, author_id, content FROM posts WHERE id = ?")
+        .bind(quotedPostId)
+        .first<{ id: string; author_id: string; content: string }>();
+      if (targetPost === null) {
+        return c.json({ error: "Quoted post not found." }, 404);
+      }
+      quotedAuthorId = targetPost.author_id;
+      quotedTargetSnippet = targetPost.content;
+    } else if (quotedCommentId !== null) {
+      const targetComment = await c.env.DB.prepare(
+        "SELECT id, author_id, content FROM comments WHERE id = ?",
+      )
+        .bind(quotedCommentId)
+        .first<{ id: string; author_id: string; content: string }>();
+      if (targetComment === null) {
+        return c.json({ error: "Quoted reply not found." }, 404);
+      }
+      quotedAuthorId = targetComment.author_id;
+      quotedTargetSnippet = targetComment.content;
+    }
 
     await c.env.DB.prepare(
-      "INSERT INTO posts (id, author_id, content, likes_count, comments_count, shares_count, created_at) VALUES (?, ?, ?, 0, 0, 0, ?)",
+      `INSERT INTO posts (id, author_id, content, likes_count, comments_count, shares_count, quoted_post_id, quoted_comment_id, created_at)
+       VALUES (?, ?, ?, 0, 0, 0, ?, ?, ?)`,
     )
-      .bind(postId, authUser.id, parsed.data.content, nowIso)
+      .bind(postId, authUser.id, parsed.data.content, quotedPostId, quotedCommentId, nowIso)
       .run();
     await c.env.DB.prepare("UPDATE users SET posts_count = posts_count + 1 WHERE id = ?")
       .bind(authUser.id)
       .run();
+
+    // Increment repost/quote counter on the quoted target and notify its author.
+    const notifiedIds: string[] = [];
+    if (quotedPostId !== null) {
+      await c.env.DB.prepare("UPDATE posts SET shares_count = shares_count + 1 WHERE id = ?")
+        .bind(quotedPostId)
+        .run();
+    } else if (quotedCommentId !== null) {
+      await c.env.DB.prepare("UPDATE comments SET shares_count = shares_count + 1 WHERE id = ?")
+        .bind(quotedCommentId)
+        .run();
+    }
+    if (quotedAuthorId !== null) {
+      await createNotification(c.env.DB, {
+        recipientId: quotedAuthorId,
+        actorId: authUser.id,
+        type: "repost",
+        postId,
+        postSnippet: parsed.data.content,
+        commentSnippet: quotedTargetSnippet,
+      });
+      notifiedIds.push(quotedAuthorId);
+    }
 
     await notifyMentionedUsers(c.env.DB, {
       content: parsed.data.content,
       actorId: authUser.id,
       postId,
       postSnippet: parsed.data.content,
+      excludeIds: notifiedIds,
     });
 
     const post = await loadHydratedPost(c.env.DB, postId, authUser.id);

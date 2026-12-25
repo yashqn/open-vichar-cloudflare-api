@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import {
   loadPostEngagement,
+  loadQuotedPostsMap,
   POST_JOIN_SELECT,
   toPublicPost,
   toPublicUser,
@@ -74,16 +75,20 @@ export function createSearchRoutes(): Hono<AppBindings> {
           .bind(...binds)
           .all<PostJoinedRow>();
 
-        const eng = await loadPostEngagement(
-          c.env.DB,
-          rowsRes.results.map((r) => r.id),
-          viewerId,
-        );
+        const [eng, quotedMap] = await Promise.all([
+          loadPostEngagement(
+            c.env.DB,
+            rowsRes.results.map((r) => r.id),
+            viewerId,
+          ),
+          loadQuotedPostsMap(c.env.DB, rowsRes.results),
+        ]);
         posts = rowsRes.results.map((row) =>
           toPublicPost(row, {
             isLiked: eng.likedIds.has(row.id),
             isShared: eng.sharedIds.has(row.id),
             isBookmarked: eng.bookmarkedIds.has(row.id),
+            quotedPost: quotedMap.get(row.id) ?? null,
           }),
         );
       }
