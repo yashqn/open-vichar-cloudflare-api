@@ -12,6 +12,7 @@
     "db:migrate:local": "cf d1 migrations apply vichar-db --local"
   },
   "dependencies": {
+    "cf-workers-smtps": "^0.1.0",
     "hono": "^4.7.0",
     "zod": "^4.6.7"
   },
