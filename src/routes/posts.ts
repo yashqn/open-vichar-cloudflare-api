@@ -26,6 +26,7 @@ import { hasPermission } from "../security/permissions.js";
 import {
   createCommentBodySchema,
   createPostBodySchema,
+  extractHashtags,
   MAX_COMMENT_DEPTH,
 } from "../security/sanitize.js";
 import type { AppBindings } from "../types.js";
@@ -72,6 +73,7 @@ export function createPostRoutes(): Hono<AppBindings> {
 
     const postId = generateId();
     const nowIso = new Date().toISOString();
+    const imageUrl = parsed.data.imageUrl ?? null;
     const quotedPostId = parsed.data.quotedPostId ?? null;
     const quotedCommentId = parsed.data.quotedCommentId ?? null;
 
@@ -105,14 +107,28 @@ export function createPostRoutes(): Hono<AppBindings> {
     }
 
     await c.env.DB.prepare(
-      `INSERT INTO posts (id, author_id, content, likes_count, comments_count, shares_count, quoted_post_id, quoted_comment_id, created_at)
-       VALUES (?, ?, ?, 0, 0, 0, ?, ?, ?)`,
+      `INSERT INTO posts (id, author_id, content, image_url, likes_count, comments_count, shares_count, quoted_post_id, quoted_comment_id, created_at)
+       VALUES (?, ?, ?, ?, 0, 0, 0, ?, ?, ?)`,
     )
-      .bind(postId, authUser.id, parsed.data.content, quotedPostId, quotedCommentId, nowIso)
+      .bind(postId, authUser.id, parsed.data.content, imageUrl, quotedPostId, quotedCommentId, nowIso)
       .run();
     await c.env.DB.prepare("UPDATE users SET posts_count = posts_count + 1 WHERE id = ?")
       .bind(authUser.id)
       .run();
+
+    // Index #hashtags for instant Explore topic discovery.
+    const tags = extractHashtags(parsed.data.content);
+    if (tags.length > 0) {
+      await Promise.all(
+        tags.map((tag) =>
+          c.env.DB.prepare(
+            "INSERT OR IGNORE INTO post_hashtags (post_id, tag_lower, created_at) VALUES (?, ?, ?)",
+          )
+            .bind(postId, tag, nowIso)
+            .run(),
+        ),
+      );
+    }
 
     // Increment repost/quote counter on the quoted target and notify its author.
     const notifiedIds: string[] = [];
@@ -162,9 +178,11 @@ export function createPostRoutes(): Hono<AppBindings> {
   app.delete("/:id", requireAuth, async (c) => {
     const postId = c.req.param("id") ?? "";
     const authUser = c.get("authUser")!;
-    const existing = await c.env.DB.prepare("SELECT id, author_id, content FROM posts WHERE id = ?")
+    const existing = await c.env.DB.prepare(
+      "SELECT id, author_id, content, image_url FROM posts WHERE id = ?",
+    )
       .bind(postId)
-      .first<{ id: string; author_id: string; content: string }>();
+      .first<{ id: string; author_id: string; content: string; image_url: string | null }>();
     if (existing === null) {
       return c.json({ error: "Post not found." }, 404);
     }
@@ -186,6 +204,15 @@ export function createPostRoutes(): Hono<AppBindings> {
     }
 
     await c.env.DB.prepare("DELETE FROM posts WHERE id = ?").bind(postId).run();
+    if (existing.image_url) {
+      const m = /^\/api\/media\/([a-fA-F0-9]{24})$/.exec(existing.image_url);
+      if (m?.[1]) {
+        if (c.env.MEDIA_BUCKET !== undefined) {
+          await c.env.MEDIA_BUCKET.delete(`media/${m[1]}`).catch(() => undefined);
+        }
+        await c.env.DB.prepare("DELETE FROM media WHERE id = ?").bind(m[1]).run();
+      }
+    }
     await c.env.DB.prepare(
       "UPDATE users SET posts_count = MAX(0, posts_count - 1), pinned_post_id = CASE WHEN pinned_post_id = ? THEN NULL ELSE pinned_post_id END WHERE id = ?",
     )

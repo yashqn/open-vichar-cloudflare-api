@@ -47,6 +47,22 @@ export function extractMentionedUsernames(text: string): string[] {
   return Array.from(found);
 }
 
+/** Extracts up to 8 unique lowercase `#hashtags` (2-32 chars, starting with a letter) from text. */
+export function extractHashtags(text: string): string[] {
+  const regex = /(?:^|[^a-zA-Z0-9_])#([a-zA-Z][a-zA-Z0-9_]{1,31})\b/g;
+  const found = new Set<string>();
+  for (const match of text.matchAll(regex)) {
+    const tag = match[1]?.toLowerCase();
+    if (tag) {
+      found.add(tag);
+      if (found.size >= 8) {
+        break;
+      }
+    }
+  }
+  return Array.from(found);
+}
+
 /**
  * Inspects binary magic bytes to ensure uploaded images are strictly PNG, JPEG, or WebP.
  * Blocks disguised HTML, SVG, or script uploads regardless of claimed Content-Type.
@@ -211,6 +227,15 @@ export const createPostBodySchema = z
         (clean) => clean.length <= MAX_POST_LENGTH,
         `Post content must be at most ${String(MAX_POST_LENGTH)} characters.`,
       ),
+    imageUrl: z
+      .union([
+        z.null(),
+        z
+          .string()
+          .trim()
+          .regex(/^\/api\/media\/[a-fA-F0-9]{24}$/, "Invalid uploaded image reference."),
+      ])
+      .optional(),
     quotedPostId: z.string().trim().min(1).max(64).optional(),
     quotedCommentId: z.string().trim().min(1).max(64).optional(),
   })
@@ -383,5 +408,11 @@ export const deleteAccountBodySchema = z
   .object({
     confirmUsername: z.string().trim().min(1, "Please type your username to confirm.").max(40),
     password: z.string().max(128).optional(),
+  })
+  .strict();
+
+export const setFeaturedWeekBodySchema = z
+  .object({
+    postId: z.string().trim().min(1, "Post ID is required.").max(64),
   })
   .strict();

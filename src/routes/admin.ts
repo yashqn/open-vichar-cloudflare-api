@@ -20,6 +20,7 @@ import {
   assignUserRolesBodySchema,
   createRoleBodySchema,
   resolveReportBodySchema,
+  setFeaturedWeekBodySchema,
   suspendUserBodySchema,
   updateRoleBodySchema,
 } from "../security/sanitize.js";
@@ -927,6 +928,89 @@ export function createAdminRoutes(): Hono<AppBindings> {
       });
 
       return c.json({ ok: true, id: reportId, status: nextStatus });
+    },
+  );
+
+  // Admin-curated Community Vichar of the Week
+  app.get(
+    "/featured-week",
+    requireAuth,
+    requireAnyPermission(["posts:delete_any", "stats:read"]),
+    async (c) => {
+      const setting = await c.env.DB.prepare(
+        "SELECT value, updated_at FROM platform_settings WHERE key = 'featured_week_post_id'",
+      ).first<{ value: string | null; updated_at: string }>();
+      if (!setting?.value) {
+        return c.json({ post: null, updatedAt: null });
+      }
+      const row = await c.env.DB.prepare(`${POST_JOIN_SELECT} WHERE p.id = ?`)
+        .bind(setting.value)
+        .first<PostJoinedRow>();
+      return c.json({
+        post: row !== null ? toPublicPost(row) : null,
+        updatedAt: row !== null ? setting.updated_at : null,
+      });
+    },
+  );
+
+  app.put(
+    "/featured-week",
+    requireAuth,
+    requireAnyPermission(["posts:delete_any"]),
+    async (c) => {
+      const authz = c.get("authz")!;
+      const body: unknown = await c.req.json().catch(() => null);
+      const parsed = setFeaturedWeekBodySchema.safeParse(body);
+      if (!parsed.success) {
+        return c.json(
+          { error: "Validation failed.", details: parsed.error.issues.map((i) => i.message) },
+          400,
+        );
+      }
+
+      const row = await c.env.DB.prepare(`${POST_JOIN_SELECT} WHERE p.id = ?`)
+        .bind(parsed.data.postId)
+        .first<PostJoinedRow>();
+      if (row === null) {
+        return c.json({ error: "Post not found." }, 404);
+      }
+
+      const nowIso = new Date().toISOString();
+      await c.env.DB.prepare(
+        "INSERT OR REPLACE INTO platform_settings (key, value, updated_at) VALUES ('featured_week_post_id', ?, ?)",
+      )
+        .bind(row.id, nowIso)
+        .run();
+
+      await recordAuditLog(c.env.DB, {
+        actorId: authz.userId,
+        actorUsername: authz.username,
+        action: "platform.feature_week",
+        targetType: "post",
+        targetId: row.id,
+        summary: `@${authz.username} featured @${row.author_username}'s post as Vichar of the Week`,
+      });
+
+      return c.json({ post: toPublicPost(row), updatedAt: nowIso });
+    },
+  );
+
+  app.delete(
+    "/featured-week",
+    requireAuth,
+    requireAnyPermission(["posts:delete_any"]),
+    async (c) => {
+      const authz = c.get("authz")!;
+      await c.env.DB.prepare("DELETE FROM platform_settings WHERE key = 'featured_week_post_id'").run();
+      await recordAuditLog(c.env.DB, {
+        actorId: authz.userId,
+        actorUsername: authz.username,
+        action: "platform.clear_feature_week",
+        targetType: "platform",
+        targetId: null,
+        summary: `@${authz.username} cleared the curated Vichar of the Week`,
+      });
+      return c.json({ ok: true });
     },
   );
 

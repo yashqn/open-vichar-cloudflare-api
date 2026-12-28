@@ -183,5 +183,83 @@ export function createFeedRoutes(): Hono<AppBindings> {
   app.get("/home", requireAuth, (c) => handlePersonalFeed(c, true));
   app.get("/following", requireAuth, (c) => handlePersonalFeed(c, false));
 
+  // Indexed #hashtag topic feed
+  app.get("/hashtag/:tag", optionalAuth, async (c) => {
+    const rawTag = (c.req.param("tag") ?? "").replace(/^#/, "").trim().toLowerCase();
+    if (!/^[a-z][a-z0-9_]{1,31}$/.test(rawTag)) {
+      return c.json({ error: "Invalid hashtag." }, 400);
+    }
+    const viewerId = c.get("authUser")?.id ?? null;
+    const safety = await loadViewerSafety(c.env.DB, viewerId);
+    const limit = Math.min(Math.max(Number.parseInt(c.req.query("limit") ?? "20", 10) || 20, 1), 50);
+    const cursor = decodeCursor(c.req.query("cursor"));
+
+    let sql = `
+      SELECT p.id, p.author_id, u.username AS author_username, u.display_name AS author_display_name,
+             u.avatar_url AS author_avatar_url, u.is_verified AS author_is_verified,
+             p.content, p.image_url, p.likes_count, p.comments_count, p.shares_count,
+             p.quoted_post_id, p.quoted_comment_id, p.created_at
+      FROM post_hashtags h
+      INNER JOIN posts p ON p.id = h.post_id
+      INNER JOIN users u ON u.id = p.author_id
+      WHERE h.tag_lower = ?`;
+    const binds: unknown[] = [rawTag];
+    if (safety.hiddenInFeeds.size > 0) {
+      const hidden = Array.from(safety.hiddenInFeeds);
+      sql += ` AND p.author_id NOT IN (${hidden.map(() => "?").join(", ")})`;
+      binds.push(...hidden);
+    }
+    if (cursor !== null) {
+      sql += " AND (p.created_at < ? OR (p.created_at = ? AND p.id < ?))";
+      binds.push(cursor.createdAt, cursor.createdAt, cursor.id);
+    }
+    sql += " ORDER BY p.created_at DESC, p.id DESC LIMIT ?";
+    binds.push(limit + 1);
+
+    const rowsRes = await c.env.DB.prepare(sql).bind(...binds).all<PostJoinedRow>();
+    const hasMore = rowsRes.results.length > limit;
+    const page = hasMore ? rowsRes.results.slice(0, limit) : rowsRes.results;
+    const last = page[page.length - 1];
+
+    return c.json({
+      tag: rawTag,
+      posts: await hydrateFeedPosts(c.env.DB, page, viewerId),
+      nextCursor: hasMore && last ? encodeCursor(last.created_at, last.id) : null,
+    });
+  });
+
+  // Top active hashtags across the platform
+  app.get("/trending-tags", async (c) => {
+    const res = await c.env.DB.prepare(
+      `SELECT tag_lower AS tag, COUNT(*) AS count
+       FROM post_hashtags
+       GROUP BY tag_lower
+       ORDER BY count DESC, MAX(created_at) DESC
+       LIMIT 12`,
+    ).all<{ tag: string; count: number }>();
+    return c.json({
+      tags: res.results.map((r) => ({ tag: r.tag, count: r.count })),
+    });
+  });
+
+  // Live Admin-curated community Vichar of the Week (falls back cleanly to null)
+  app.get("/featured-week", optionalAuth, async (c) => {
+    const viewerId = c.get("authUser")?.id ?? null;
+    const setting = await c.env.DB.prepare(
+      "SELECT value, updated_at FROM platform_settings WHERE key = 'featured_week_post_id'",
+    ).first<{ value: string | null; updated_at: string }>();
+    if (!setting?.value) {
+      return c.json({ post: null, updatedAt: null });
+    }
+    const row = await c.env.DB.prepare(`${POST_JOIN_SELECT} WHERE p.id = ?`)
+      .bind(setting.value)
+      .first<PostJoinedRow>();
+    if (row === null) {
+      return c.json({ post: null, updatedAt: null });
+    }
+    const hydrated = await hydrateFeedPosts(c.env.DB, [row], viewerId);
+    return c.json({ post: hydrated[0] ?? null, updatedAt: setting.updated_at });
+  });
+
   return app;
 }

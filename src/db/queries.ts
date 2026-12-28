@@ -44,6 +44,7 @@ export interface PostJoinedRow {
   author_avatar_url: string | null;
   author_is_verified: number;
   content: string;
+  image_url?: string | null;
   likes_count: number;
   comments_count: number;
   shares_count: number;
@@ -181,6 +182,7 @@ export function toPublicPost(
     authorAvatarUrl: row.author_avatar_url ?? null,
     authorIsVerified: row.author_is_verified === 1,
     content: row.content,
+    imageUrl: row.image_url ?? null,
     likesCount: row.likes_count,
     commentsCount: row.comments_count,
     sharesCount: row.shares_count,
@@ -274,7 +276,7 @@ export async function loadCommentEngagement(
 export const POST_JOIN_SELECT = `
   SELECT p.id, p.author_id, u.username AS author_username, u.display_name AS author_display_name,
          u.avatar_url AS author_avatar_url, u.is_verified AS author_is_verified,
-         p.content, p.likes_count, p.comments_count, p.shares_count,
+         p.content, p.image_url, p.likes_count, p.comments_count, p.shares_count,
          p.quoted_post_id, p.quoted_comment_id, p.created_at
   FROM posts p
   INNER JOIN users u ON u.id = p.author_id

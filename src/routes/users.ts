@@ -664,7 +664,7 @@ export function createUserRoutes(): Hono<AppBindings> {
     let sql = `
       SELECT p.id, p.author_id, u.username AS author_username, u.display_name AS author_display_name,
              u.avatar_url AS author_avatar_url, u.is_verified AS author_is_verified,
-             p.content, p.likes_count, p.comments_count, p.shares_count,
+             p.content, p.image_url, p.likes_count, p.comments_count, p.shares_count,
              p.quoted_post_id, p.quoted_comment_id, p.created_at,
              s.created_at AS reposted_at
       FROM shares s
