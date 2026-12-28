@@ -19,6 +19,7 @@ import { ALL_PERMISSIONS, PERMISSION_CATALOG, type Permission } from "../securit
 import {
   assignUserRolesBodySchema,
   createRoleBodySchema,
+  resolveReportBodySchema,
   suspendUserBodySchema,
   updateRoleBodySchema,
 } from "../security/sanitize.js";
@@ -113,25 +114,31 @@ export function createAdminRoutes(): Hono<AppBindings> {
   });
 
   app.get("/stats", requireAuth, requireAnyPermission(["stats:read"]), async (c) => {
-    const [users, posts, comments, likes, reposts, roles, suspended, logs] = await Promise.all([
-      c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM users").first<{ cnt: number }>(),
-      c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM posts").first<{ cnt: number }>(),
-      c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM comments").first<{ cnt: number }>(),
-      c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM likes").first<{ cnt: number }>(),
-      c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM shares").first<{ cnt: number }>(),
-      c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM roles").first<{ cnt: number }>(),
-      c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM users WHERE suspended = 1").first<{ cnt: number }>(),
-      c.env.DB.prepare("SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 30").all<{
-        id: string;
-        actor_id: string;
-        actor_username: string;
-        action: string;
-        target_type: "role" | "user" | "post" | "comment" | "platform";
-        target_id: string | null;
-        summary: string;
-        created_at: string;
-      }>(),
-    ]);
+    const [users, posts, comments, likes, reposts, roles, suspended, openReports, logs] =
+      await Promise.all([
+        c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM users").first<{ cnt: number }>(),
+        c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM posts").first<{ cnt: number }>(),
+        c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM comments").first<{ cnt: number }>(),
+        c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM likes").first<{ cnt: number }>(),
+        c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM shares").first<{ cnt: number }>(),
+        c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM roles").first<{ cnt: number }>(),
+        c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM users WHERE suspended = 1").first<{
+          cnt: number;
+        }>(),
+        c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM reports WHERE status = 'open'").first<{
+          cnt: number;
+        }>(),
+        c.env.DB.prepare("SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 30").all<{
+          id: string;
+          actor_id: string;
+          actor_username: string;
+          action: string;
+          target_type: "role" | "user" | "post" | "comment" | "report" | "platform";
+          target_id: string | null;
+          summary: string;
+          created_at: string;
+        }>(),
+      ]);
 
     return c.json({
       stats: {
@@ -142,6 +149,7 @@ export function createAdminRoutes(): Hono<AppBindings> {
         repostsCount: reposts?.cnt ?? 0,
         rolesCount: roles?.cnt ?? 0,
         suspendedUsersCount: suspended?.cnt ?? 0,
+        openReportsCount: openReports?.cnt ?? 0,
       },
       recentAuditLogs: logs.results.map((l) => ({
         id: l.id,
@@ -691,6 +699,236 @@ export function createAdminRoutes(): Hono<AppBindings> {
       nextOffset: hasMore ? offset + page.length : null,
     });
   });
+
+  // Moderation Reports Queue
+  app.get(
+    "/reports",
+    requireAuth,
+    requireAnyPermission(["posts:delete_any", "comments:delete_any", "users:suspend", "stats:read"]),
+    async (c) => {
+      const status = c.req.query("status") ?? "open";
+      const limit = Math.min(Math.max(Number.parseInt(c.req.query("limit") ?? "25", 10) || 25, 1), 100);
+      const offset = Math.max(Number.parseInt(c.req.query("offset") ?? "0", 10) || 0, 0);
+
+      let where = "";
+      const binds: unknown[] = [];
+      if (status === "open" || status === "resolved" || status === "dismissed") {
+        where = "WHERE r.status = ?";
+        binds.push(status);
+      }
+
+      const [totalRes, rowsRes] = await Promise.all([
+        c.env.DB.prepare(`SELECT COUNT(*) AS cnt FROM reports r ${where}`)
+          .bind(...binds)
+          .first<{ cnt: number }>(),
+        c.env.DB.prepare(
+          `SELECT r.id, r.target_type, r.target_id, r.target_author_id, r.reason, r.details,
+                  r.status, r.resolution_note, r.resolved_by, r.resolved_at, r.created_at,
+                  rep.id AS reporter_id, rep.username AS reporter_username, rep.display_name AS reporter_display_name,
+                  ta.username AS target_author_username, ta.display_name AS target_author_display_name,
+                  ta.suspended AS target_author_suspended,
+                  res.username AS resolved_by_username,
+                  p.content AS post_content,
+                  cm.content AS comment_content,
+                  cm.post_id AS comment_post_id
+           FROM reports r
+           INNER JOIN users rep ON rep.id = r.reporter_id
+           LEFT JOIN users ta ON ta.id = r.target_author_id
+           LEFT JOIN users res ON res.id = r.resolved_by
+           LEFT JOIN posts p ON r.target_type = 'post' AND p.id = r.target_id
+           LEFT JOIN comments cm ON r.target_type = 'comment' AND cm.id = r.target_id
+           ${where}
+           ORDER BY r.created_at DESC
+           LIMIT ? OFFSET ?`,
+        )
+          .bind(...binds, limit + 1, offset)
+          .all<{
+            id: string;
+            target_type: "post" | "comment" | "user";
+            target_id: string;
+            target_author_id: string | null;
+            reason: string;
+            details: string;
+            status: "open" | "resolved" | "dismissed";
+            resolution_note: string | null;
+            resolved_by: string | null;
+            resolved_at: string | null;
+            created_at: string;
+            reporter_id: string;
+            reporter_username: string;
+            reporter_display_name: string;
+            target_author_username: string | null;
+            target_author_display_name: string | null;
+            target_author_suspended: number | null;
+            resolved_by_username: string | null;
+            post_content: string | null;
+            comment_content: string | null;
+            comment_post_id: string | null;
+          }>(),
+      ]);
+
+      const hasMore = rowsRes.results.length > limit;
+      const page = hasMore ? rowsRes.results.slice(0, limit) : rowsRes.results;
+      return c.json({
+        reports: page.map((r) => ({
+          id: r.id,
+          targetType: r.target_type,
+          targetId: r.target_id,
+          targetPostId: r.target_type === "post" ? r.target_id : (r.comment_post_id ?? null),
+          targetAuthorId: r.target_author_id,
+          targetAuthorUsername: r.target_author_username,
+          targetAuthorDisplayName: r.target_author_display_name,
+          targetAuthorSuspended: r.target_author_suspended === 1,
+          targetSnippet:
+            r.target_type === "post"
+              ? r.post_content
+              : r.target_type === "comment"
+                ? r.comment_content
+                : null,
+          reporterId: r.reporter_id,
+          reporterUsername: r.reporter_username,
+          reporterDisplayName: r.reporter_display_name,
+          reason: r.reason,
+          details: r.details,
+          status: r.status,
+          resolutionNote: r.resolution_note,
+          resolvedByUsername: r.resolved_by_username,
+          resolvedAt: r.resolved_at,
+          createdAt: r.created_at,
+        })),
+        total: totalRes?.cnt ?? 0,
+        hasMore,
+        nextOffset: hasMore ? offset + page.length : null,
+      });
+    },
+  );
+
+  app.patch(
+    "/reports/:id",
+    requireAuth,
+    requireAnyPermission(["posts:delete_any", "comments:delete_any", "users:suspend"]),
+    async (c) => {
+      const authz = c.get("authz")!;
+      const reportId = c.req.param("id") ?? "";
+      const body: unknown = await c.req.json().catch(() => null);
+      const parsed = resolveReportBodySchema.safeParse(body);
+      if (!parsed.success) {
+        return c.json(
+          { error: "Validation failed.", details: parsed.error.issues.map((i) => i.message) },
+          400,
+        );
+      }
+
+      const report = await c.env.DB.prepare(
+        "SELECT id, target_type, target_id, target_author_id, reason, status FROM reports WHERE id = ?",
+      )
+        .bind(reportId)
+        .first<{
+          id: string;
+          target_type: "post" | "comment" | "user";
+          target_id: string;
+          target_author_id: string | null;
+          reason: string;
+          status: string;
+        }>();
+      if (report === null) {
+        return c.json({ error: "Report not found." }, 404);
+      }
+
+      const { action, note } = parsed.data;
+      const nowIso = new Date().toISOString();
+      let nextStatus: "resolved" | "dismissed" = action === "dismiss" ? "dismissed" : "resolved";
+      let summary = `@${authz.username} marked report ${reportId} (${report.target_type}) as ${nextStatus}`;
+
+      if (action === "delete_target") {
+        if (report.target_type === "post") {
+          if (!authz.permissions.includes("posts:delete_any")) {
+            return c.json({ error: "Missing posts:delete_any permission." }, 403);
+          }
+          const post = await c.env.DB.prepare("SELECT id, author_id FROM posts WHERE id = ?")
+            .bind(report.target_id)
+            .first<{ id: string; author_id: string }>();
+          if (post !== null) {
+            await c.env.DB.prepare("DELETE FROM posts WHERE id = ?").bind(post.id).run();
+            await c.env.DB.prepare(
+              "UPDATE users SET posts_count = MAX(0, posts_count - 1), pinned_post_id = CASE WHEN pinned_post_id = ? THEN NULL ELSE pinned_post_id END WHERE id = ?",
+            )
+              .bind(post.id, post.author_id)
+              .run();
+          }
+          summary = `@${authz.username} deleted reported post ${report.target_id} (report ${reportId})`;
+        } else if (report.target_type === "comment") {
+          if (!authz.permissions.includes("comments:delete_any")) {
+            return c.json({ error: "Missing comments:delete_any permission." }, 403);
+          }
+          const cm = await c.env.DB.prepare("SELECT id, post_id FROM comments WHERE id = ?")
+            .bind(report.target_id)
+            .first<{ id: string; post_id: string }>();
+          if (cm !== null) {
+            await c.env.DB.prepare("DELETE FROM comments WHERE id = ?").bind(cm.id).run();
+            await c.env.DB.prepare("UPDATE posts SET comments_count = MAX(0, comments_count - 1) WHERE id = ?")
+              .bind(cm.post_id)
+              .run();
+          }
+          summary = `@${authz.username} deleted reported reply ${report.target_id} (report ${reportId})`;
+        } else {
+          return c.json({ error: "Use suspend_target for user account reports." }, 400);
+        }
+        nextStatus = "resolved";
+      } else if (action === "suspend_target") {
+        if (!authz.permissions.includes("users:suspend")) {
+          return c.json({ error: "Missing users:suspend permission." }, 403);
+        }
+        const suspendUserId = report.target_author_id ?? (report.target_type === "user" ? report.target_id : null);
+        if (!suspendUserId) {
+          return c.json({ error: "No target account associated with this report." }, 400);
+        }
+        if (suspendUserId === authz.userId) {
+          return c.json({ error: "You cannot suspend your own account." }, 400);
+        }
+        const targetAuthz = await resolveUserAuthorization(c.env.DB, suspendUserId);
+        if (targetAuthz?.isAdmin && !authz.isAdmin) {
+          return c.json({ error: "Only Platform Admins can suspend another Platform Admin." }, 403);
+        }
+        if (targetAuthz?.isAdmin && (await countActiveAdmins(c.env.DB)) <= 1) {
+          return c.json({ error: "Cannot suspend the last active Platform Admin." }, 400);
+        }
+        const suspendReason = note || `Moderated via report (${report.reason})`;
+        await Promise.all([
+          c.env.DB.prepare(
+            "UPDATE users SET suspended = 1, suspended_reason = ?, suspended_at = ?, updated_at = ? WHERE id = ?",
+          )
+            .bind(suspendReason, nowIso, nowIso, suspendUserId)
+            .run(),
+          c.env.DB.prepare(
+            "UPDATE refresh_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL",
+          )
+            .bind(nowIso, suspendUserId)
+            .run(),
+        ]);
+        summary = `@${authz.username} suspended user ${suspendUserId} via report ${reportId}: ${suspendReason}`;
+        nextStatus = "resolved";
+      }
+
+      await c.env.DB.prepare(
+        `UPDATE reports SET status = ?, resolution_note = ?, resolved_by = ?, resolved_at = ?
+         WHERE id = ?`,
+      )
+        .bind(nextStatus, note ?? null, authz.userId, nowIso, reportId)
+        .run();
+
+      await recordAuditLog(c.env.DB, {
+        actorId: authz.userId,
+        actorUsername: authz.username,
+        action: `report.${action}`,
+        targetType: "report",
+        targetId: reportId,
+        summary,
+      });
+
+      return c.json({ ok: true, id: reportId, status: nextStatus });
+    },
+  );
 
   return app;
 }

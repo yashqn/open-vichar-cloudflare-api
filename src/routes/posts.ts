@@ -13,7 +13,9 @@ import {
   type CommentJoinedRow,
   type PostJoinedRow,
 } from "../db/queries.js";
+import { isBlockedBetween, loadViewerSafety } from "../db/safety.js";
 import {
+  enforceRateLimit,
   optionalAuth,
   recordAuditLog,
   requireAuth,
@@ -54,6 +56,11 @@ export function createPostRoutes(): Hono<AppBindings> {
   const app = new Hono<AppBindings>();
 
   app.post("/", requireAuth, async (c) => {
+    const authUser = c.get("authUser")!;
+    if (!(await enforceRateLimit(c, "write:post", 15, 600, authUser.id))) {
+      return c.json({ error: "You are posting too quickly. Please wait a few minutes and try again." }, 429);
+    }
+
     const body: unknown = await c.req.json().catch(() => null);
     const parsed = createPostBodySchema.safeParse(body);
     if (!parsed.success) {
@@ -63,7 +70,6 @@ export function createPostRoutes(): Hono<AppBindings> {
       );
     }
 
-    const authUser = c.get("authUser")!;
     const postId = generateId();
     const nowIso = new Date().toISOString();
     const quotedPostId = parsed.data.quotedPostId ?? null;
@@ -92,6 +98,10 @@ export function createPostRoutes(): Hono<AppBindings> {
       }
       quotedAuthorId = targetComment.author_id;
       quotedTargetSnippet = targetComment.content;
+    }
+
+    if (quotedAuthorId !== null && (await isBlockedBetween(c.env.DB, authUser.id, quotedAuthorId))) {
+      return c.json({ error: "You cannot quote content from this account." }, 403);
     }
 
     await c.env.DB.prepare(
@@ -189,11 +199,17 @@ export function createPostRoutes(): Hono<AppBindings> {
   app.post("/:id/like", requireAuth, async (c) => {
     const postId = c.req.param("id") ?? "";
     const authUser = c.get("authUser")!;
+    if (!(await enforceRateLimit(c, "write:engage", 120, 300, authUser.id))) {
+      return c.json({ error: "Too many actions in a short time. Please slow down." }, 429);
+    }
     const postRow = await c.env.DB.prepare("SELECT id, author_id, content FROM posts WHERE id = ?")
       .bind(postId)
       .first<{ id: string; author_id: string; content: string }>();
     if (postRow === null) {
       return c.json({ error: "Post not found." }, 404);
+    }
+    if (await isBlockedBetween(c.env.DB, authUser.id, postRow.author_id)) {
+      return c.json({ error: "You cannot interact with this account." }, 403);
     }
 
     const res = await c.env.DB.prepare(
@@ -240,11 +256,17 @@ export function createPostRoutes(): Hono<AppBindings> {
   const handleRepost = async (c: Context<AppBindings>) => {
     const postId = c.req.param("id") ?? "";
     const authUser = c.get("authUser")!;
+    if (!(await enforceRateLimit(c, "write:engage", 120, 300, authUser.id))) {
+      return c.json({ error: "Too many actions in a short time. Please slow down." }, 429);
+    }
     const postRow = await c.env.DB.prepare("SELECT id, author_id, content FROM posts WHERE id = ?")
       .bind(postId)
       .first<{ id: string; author_id: string; content: string }>();
     if (postRow === null) {
       return c.json({ error: "Post not found." }, 404);
+    }
+    if (await isBlockedBetween(c.env.DB, authUser.id, postRow.author_id)) {
+      return c.json({ error: "You cannot interact with this account." }, 403);
     }
     const res = await c.env.DB.prepare(
       "INSERT OR IGNORE INTO shares (post_id, user_id, created_at) VALUES (?, ?, ?)",
@@ -356,6 +378,7 @@ export function createPostRoutes(): Hono<AppBindings> {
   app.get("/:id/comments", optionalAuth, async (c) => {
     const postId = c.req.param("id") ?? "";
     const viewerId = c.get("authUser")?.id ?? null;
+    const safety = await loadViewerSafety(c.env.DB, viewerId);
     const limit = Math.min(Math.max(Number.parseInt(c.req.query("limit") ?? "100", 10) || 100, 1), 200);
     const cursor = decodeCursor(c.req.query("cursor"));
 
@@ -368,6 +391,11 @@ export function createPostRoutes(): Hono<AppBindings> {
       INNER JOIN users u ON u.id = cm.author_id
       WHERE cm.post_id = ?`;
     const binds: unknown[] = [postId];
+    if (safety.hiddenInFeeds.size > 0) {
+      const hidden = Array.from(safety.hiddenInFeeds);
+      sql += ` AND cm.author_id NOT IN (${hidden.map(() => "?").join(", ")})`;
+      binds.push(...hidden);
+    }
     if (cursor !== null) {
       sql += " AND (cm.created_at > ? OR (cm.created_at = ? AND cm.id > ?))";
       binds.push(cursor.createdAt, cursor.createdAt, cursor.id);
@@ -400,6 +428,10 @@ export function createPostRoutes(): Hono<AppBindings> {
 
   app.post("/:id/comments", requireAuth, async (c) => {
     const postId = c.req.param("id") ?? "";
+    const authUser = c.get("authUser")!;
+    if (!(await enforceRateLimit(c, "write:comment", 30, 600, authUser.id))) {
+      return c.json({ error: "You are replying too quickly. Please wait a few minutes and try again." }, 429);
+    }
     const body: unknown = await c.req.json().catch(() => null);
     const parsed = createCommentBodySchema.safeParse(body);
     if (!parsed.success) {
@@ -409,12 +441,14 @@ export function createPostRoutes(): Hono<AppBindings> {
       );
     }
 
-    const authUser = c.get("authUser")!;
     const postRow = await c.env.DB.prepare("SELECT id, author_id, content FROM posts WHERE id = ?")
       .bind(postId)
       .first<{ id: string; author_id: string; content: string }>();
     if (postRow === null) {
       return c.json({ error: "Post not found." }, 404);
+    }
+    if (await isBlockedBetween(c.env.DB, authUser.id, postRow.author_id)) {
+      return c.json({ error: "You cannot reply to this account." }, 403);
     }
 
     let parentCommentId: string | null = null;

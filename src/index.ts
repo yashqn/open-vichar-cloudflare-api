@@ -6,6 +6,7 @@ import { createGoogleAuthRoutes } from "./routes/google-auth.js";
 import { createMediaRoutes } from "./routes/media.js";
 import { createNotificationRoutes } from "./routes/notifications.js";
 import { createPostRoutes } from "./routes/posts.js";
+import { createReportRoutes } from "./routes/reports.js";
 import { createSearchRoutes } from "./routes/search.js";
 import { createUserRoutes } from "./routes/users.js";
 import type { AppBindings } from "./types.js";
@@ -109,6 +110,7 @@ app.route("/api/users", createUserRoutes());
 app.route("/api", createMediaRoutes());
 app.route("/api/search", createSearchRoutes());
 app.route("/api/notifications", createNotificationRoutes());
+app.route("/api/reports", createReportRoutes());
 app.route("/api/admin", createAdminRoutes());
 
 app.notFound((c) => c.json({ error: "Endpoint not found." }, 404));

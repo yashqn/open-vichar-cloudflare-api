@@ -344,3 +344,44 @@ export const suspendUserBodySchema = z
       .optional(),
   })
   .strict();
+
+export const REPORT_REASONS = [
+  "spam",
+  "harassment",
+  "hate",
+  "misinformation",
+  "impersonation",
+  "other",
+] as const;
+
+export const createReportBodySchema = z
+  .object({
+    targetType: z.enum(["post", "comment", "user"]),
+    targetId: z.string().trim().min(1, "Target ID is required.").max(64),
+    reason: z.enum(REPORT_REASONS),
+    details: z
+      .string()
+      .max(500, "Additional details must be at most 500 characters.")
+      .transform((raw) => sanitizePlainText(raw))
+      .optional()
+      .default(""),
+  })
+  .strict();
+
+export const resolveReportBodySchema = z
+  .object({
+    action: z.enum(["dismiss", "resolve", "delete_target", "suspend_target"]),
+    note: z
+      .string()
+      .max(300)
+      .transform((raw) => sanitizePlainText(raw))
+      .optional(),
+  })
+  .strict();
+
+export const deleteAccountBodySchema = z
+  .object({
+    confirmUsername: z.string().trim().min(1, "Please type your username to confirm.").max(40),
+    password: z.string().max(128).optional(),
+  })
+  .strict();

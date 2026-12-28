@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { toPublicUser, type UserRow } from "../db/queries.js";
-import { requireAuth, resolveUserAuthorization } from "../security/auth-middleware.js";
+import { enforceRateLimit, requireAuth, resolveUserAuthorization } from "../security/auth-middleware.js";
 import { generateId } from "../security/crypto.js";
 import { detectImageContentType, MAX_IMAGE_BYTES } from "../security/sanitize.js";
 import type { AppBindings } from "../types.js";
@@ -32,6 +32,9 @@ export function createMediaRoutes(): Hono<AppBindings> {
 
     app.post(`/users/me/${kind}`, requireAuth, async (c) => {
       const authUser = c.get("authUser")!;
+      if (!(await enforceRateLimit(c, "write:media", 10, 3600, authUser.id))) {
+        return c.json({ error: "Too many image uploads. Please try again later." }, 429);
+      }
       let bytes: Uint8Array;
       try {
         const form = await c.req.formData();

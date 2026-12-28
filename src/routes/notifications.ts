@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import { decodeCursor, encodeCursor } from "../db/queries.js";
+import { loadViewerSafety } from "../db/safety.js";
 import { requireAuth } from "../security/auth-middleware.js";
 import type { AppBindings } from "../types.js";
 
@@ -7,28 +8,36 @@ import type { AppBindings } from "../types.js";
 async function countUnreadAndUnseen(
   db: D1Database,
   userId: string,
+  hiddenActorIds: ReadonlySet<string>,
 ): Promise<{ unreadCount: number; unseenCount: number }> {
   const userRow = await db
     .prepare("SELECT notifications_seen_at FROM users WHERE id = ?")
     .bind(userId)
     .first<{ notifications_seen_at: string | null }>();
   const seenAt = userRow?.notifications_seen_at ?? null;
+  const hidden = Array.from(hiddenActorIds);
+  const excludeClause =
+    hidden.length > 0 ? ` AND actor_id NOT IN (${hidden.map(() => "?").join(", ")})` : "";
 
   const [unreadRes, unseenRes] = await Promise.all([
     db
-      .prepare("SELECT COUNT(*) AS cnt FROM notifications WHERE recipient_id = ? AND read = 0")
-      .bind(userId)
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM notifications WHERE recipient_id = ? AND read = 0${excludeClause}`,
+      )
+      .bind(userId, ...hidden)
       .first<{ cnt: number }>(),
     seenAt !== null
       ? db
           .prepare(
-            "SELECT COUNT(*) AS cnt FROM notifications WHERE recipient_id = ? AND read = 0 AND created_at > ?",
+            `SELECT COUNT(*) AS cnt FROM notifications WHERE recipient_id = ? AND read = 0 AND created_at > ?${excludeClause}`,
           )
-          .bind(userId, seenAt)
+          .bind(userId, seenAt, ...hidden)
           .first<{ cnt: number }>()
       : db
-          .prepare("SELECT COUNT(*) AS cnt FROM notifications WHERE recipient_id = ? AND read = 0")
-          .bind(userId)
+          .prepare(
+            `SELECT COUNT(*) AS cnt FROM notifications WHERE recipient_id = ? AND read = 0${excludeClause}`,
+          )
+          .bind(userId, ...hidden)
           .first<{ cnt: number }>(),
   ]);
 
@@ -44,6 +53,7 @@ export function createNotificationRoutes(): Hono<AppBindings> {
 
   app.get("/", requireAuth, async (c) => {
     const authUser = c.get("authUser")!;
+    const safety = await loadViewerSafety(c.env.DB, authUser.id);
     const filter = c.req.query("filter") === "unread" ? "unread" : "all";
     const limit = Math.min(Math.max(Number.parseInt(c.req.query("limit") ?? "20", 10) || 20, 1), 50);
     const cursor = decodeCursor(c.req.query("cursor"));
@@ -56,6 +66,11 @@ export function createNotificationRoutes(): Hono<AppBindings> {
       INNER JOIN users u ON u.id = n.actor_id
       WHERE n.recipient_id = ?`;
     const binds: unknown[] = [authUser.id];
+    if (safety.hiddenInFeeds.size > 0) {
+      const hidden = Array.from(safety.hiddenInFeeds);
+      sql += ` AND n.actor_id NOT IN (${hidden.map(() => "?").join(", ")})`;
+      binds.push(...hidden);
+    }
     if (filter === "unread") {
       sql += " AND n.read = 0";
     }
@@ -81,7 +96,7 @@ export function createNotificationRoutes(): Hono<AppBindings> {
         read: number;
         created_at: string;
       }>(),
-      countUnreadAndUnseen(c.env.DB, authUser.id),
+      countUnreadAndUnseen(c.env.DB, authUser.id, safety.hiddenInFeeds),
     ]);
 
     const hasMore = rowsRes.results.length > limit;
@@ -111,7 +126,8 @@ export function createNotificationRoutes(): Hono<AppBindings> {
 
   app.get("/unread-count", requireAuth, async (c) => {
     const authUser = c.get("authUser")!;
-    const counts = await countUnreadAndUnseen(c.env.DB, authUser.id);
+    const safety = await loadViewerSafety(c.env.DB, authUser.id);
+    const counts = await countUnreadAndUnseen(c.env.DB, authUser.id, safety.hiddenInFeeds);
     return c.json(counts);
   });
 
@@ -156,7 +172,8 @@ export function createNotificationRoutes(): Hono<AppBindings> {
       return c.json({ error: "Notification not found." }, 404);
     }
 
-    const counts = await countUnreadAndUnseen(c.env.DB, authUser.id);
+    const safety = await loadViewerSafety(c.env.DB, authUser.id);
+    const counts = await countUnreadAndUnseen(c.env.DB, authUser.id, safety.hiddenInFeeds);
     return c.json({
       ok: true,
       notification: {

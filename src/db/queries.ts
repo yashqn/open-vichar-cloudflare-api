@@ -118,6 +118,9 @@ export function toPublicUser(
     bookmarksCount?: number;
     roles?: RoleSummary[];
     permissions?: Permission[];
+    isBlocked?: boolean;
+    isMuted?: boolean;
+    blockedByTarget?: boolean;
   },
 ) {
   return {
@@ -146,6 +149,9 @@ export function toPublicUser(
     ...(extras?.bookmarksCount !== undefined ? { bookmarksCount: extras.bookmarksCount } : {}),
     ...(extras?.roles !== undefined ? { roles: extras.roles } : {}),
     ...(extras?.permissions !== undefined ? { permissions: extras.permissions } : {}),
+    ...(extras?.isBlocked !== undefined ? { isBlocked: extras.isBlocked } : {}),
+    ...(extras?.isMuted !== undefined ? { isMuted: extras.isMuted } : {}),
+    ...(extras?.blockedByTarget !== undefined ? { blockedByTarget: extras.blockedByTarget } : {}),
     isVerified: row.is_verified === 1,
     verifiedAt: row.is_verified === 1 ? (row.verified_at ?? row.updated_at ?? row.created_at) : null,
     suspended: row.suspended === 1,

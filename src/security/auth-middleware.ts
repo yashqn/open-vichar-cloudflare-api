@@ -153,23 +153,42 @@ export function requireAnyPermission(
 }
 
 /**
- * Lightweight D1-backed per-IP fixed-window rate limiter for auth & email endpoints
- * so brute-force limits persist across Workers isolates globally.
+ * Lightweight D1-backed fixed-window rate limiter for auth, OTP, and write endpoints
+ * so abuse limits persist across Workers isolates globally.
+ * Pass `subjectKey` (e.g. authenticated user ID) for per-user write limits; defaults to client IP.
  */
 export async function enforceRateLimit(
   c: Context<AppBindings>,
   scope: string,
   maxRequests: number,
   windowSeconds = 60,
+  subjectKey?: string,
 ): Promise<boolean> {
-  const ip = c.req.header("cf-connecting-ip") ?? c.req.header("x-forwarded-for") ?? "unknown";
-  const bucketKey = `${scope}:${ip}`;
+  const subject =
+    subjectKey ?? c.req.header("cf-connecting-ip") ?? c.req.header("x-forwarded-for") ?? "unknown";
+  const bucketKey = `${scope}:${subject}`;
   const nowSec = Math.floor(Date.now() / 1000);
   const existing = await c.env.DB.prepare(
     "SELECT count, reset_at FROM rate_limits WHERE bucket_key = ?",
   )
     .bind(bucketKey)
     .first<{ count: number; reset_at: number }>();
+
+  // Opportunistically prune expired rate-limit & session rows (~2% of calls) in the background
+  // to keep D1 storage lean without burning extra cron quota.
+  if (Math.random() < 0.02) {
+    const prunePromise = Promise.all([
+      c.env.DB.prepare("DELETE FROM rate_limits WHERE reset_at < ?").bind(nowSec - 300).run(),
+      c.env.DB.prepare("DELETE FROM refresh_tokens WHERE expires_at < ?")
+        .bind(new Date(Date.now() - 86_400_000).toISOString())
+        .run(),
+    ]).catch(() => undefined);
+    try {
+      c.executionCtx.waitUntil(prunePromise);
+    } catch {
+      void prunePromise;
+    }
+  }
 
   if (existing === null || existing.reset_at <= nowSec) {
     await c.env.DB.prepare(
@@ -197,7 +216,7 @@ export async function recordAuditLog(
     actorId: string;
     actorUsername: string;
     action: string;
-    targetType: "role" | "user" | "post" | "comment" | "platform";
+    targetType: "role" | "user" | "post" | "comment" | "report" | "platform";
     targetId?: string | null;
     summary: string;
   },

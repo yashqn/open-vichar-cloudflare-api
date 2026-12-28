@@ -8,6 +8,7 @@ import {
   toPublicPost,
   type PostJoinedRow,
 } from "../db/queries.js";
+import { loadViewerSafety } from "../db/safety.js";
 import { optionalAuth, requireAuth } from "../security/auth-middleware.js";
 import type { AppBindings } from "../types.js";
 
@@ -36,6 +37,8 @@ export function createFeedRoutes(): Hono<AppBindings> {
   const app = new Hono<AppBindings>();
 
   app.get("/random", optionalAuth, async (c) => {
+    const viewerId = c.get("authUser")?.id ?? null;
+    const safety = await loadViewerSafety(c.env.DB, viewerId);
     const limit = Math.min(Math.max(Number.parseInt(c.req.query("limit") ?? "20", 10) || 20, 1), 50);
     const excludeRaw = c.req.query("exclude") ?? "";
     const excludeIds = excludeRaw
@@ -45,10 +48,19 @@ export function createFeedRoutes(): Hono<AppBindings> {
       .slice(0, 200);
 
     let sql = POST_JOIN_SELECT;
+    const whereClauses: string[] = [];
     const binds: unknown[] = [];
     if (excludeIds.length > 0) {
-      sql += ` WHERE p.id NOT IN (${excludeIds.map(() => "?").join(", ")})`;
+      whereClauses.push(`p.id NOT IN (${excludeIds.map(() => "?").join(", ")})`);
       binds.push(...excludeIds);
+    }
+    if (safety.hiddenInFeeds.size > 0) {
+      const hidden = Array.from(safety.hiddenInFeeds);
+      whereClauses.push(`p.author_id NOT IN (${hidden.map(() => "?").join(", ")})`);
+      binds.push(...hidden);
+    }
+    if (whereClauses.length > 0) {
+      sql += ` WHERE ${whereClauses.join(" AND ")}`;
     }
     sql += " ORDER BY RANDOM() LIMIT ?";
     binds.push(limit + 1);
@@ -58,20 +70,31 @@ export function createFeedRoutes(): Hono<AppBindings> {
     const page = hasMore ? rowsRes.results.slice(0, limit) : rowsRes.results;
 
     return c.json({
-      posts: await hydrateFeedPosts(c.env.DB, page, c.get("authUser")?.id ?? null),
+      posts: await hydrateFeedPosts(c.env.DB, page, viewerId),
       hasMore,
     });
   });
 
   app.get("/explore", optionalAuth, async (c) => {
+    const viewerId = c.get("authUser")?.id ?? null;
+    const safety = await loadViewerSafety(c.env.DB, viewerId);
     const limit = Math.min(Math.max(Number.parseInt(c.req.query("limit") ?? "20", 10) || 20, 1), 50);
     const cursor = decodeCursor(c.req.query("cursor"));
 
     let sql = POST_JOIN_SELECT;
+    const whereClauses: string[] = [];
     const binds: unknown[] = [];
     if (cursor !== null) {
-      sql += " WHERE (p.created_at < ? OR (p.created_at = ? AND p.id < ?))";
+      whereClauses.push("(p.created_at < ? OR (p.created_at = ? AND p.id < ?))");
       binds.push(cursor.createdAt, cursor.createdAt, cursor.id);
+    }
+    if (safety.hiddenInFeeds.size > 0) {
+      const hidden = Array.from(safety.hiddenInFeeds);
+      whereClauses.push(`p.author_id NOT IN (${hidden.map(() => "?").join(", ")})`);
+      binds.push(...hidden);
+    }
+    if (whereClauses.length > 0) {
+      sql += ` WHERE ${whereClauses.join(" AND ")}`;
     }
     sql += " ORDER BY p.created_at DESC, p.id DESC LIMIT ?";
     binds.push(limit + 1);
@@ -82,25 +105,33 @@ export function createFeedRoutes(): Hono<AppBindings> {
     const last = page[page.length - 1];
 
     return c.json({
-      posts: await hydrateFeedPosts(c.env.DB, page, c.get("authUser")?.id ?? null),
+      posts: await hydrateFeedPosts(c.env.DB, page, viewerId),
       nextCursor: hasMore && last ? encodeCursor(last.created_at, last.id) : null,
     });
   });
 
   app.get("/top", optionalAuth, async (c) => {
+    const viewerId = c.get("authUser")?.id ?? null;
+    const safety = await loadViewerSafety(c.env.DB, viewerId);
     const limit = Math.min(Math.max(Number.parseInt(c.req.query("limit") ?? "20", 10) || 20, 1), 50);
     const offset = Math.max(Number.parseInt(c.req.query("offset") ?? "0", 10) || 0, 0);
 
     // Uses precomputed `engagement_score` + `idx_posts_engagement` index for fast ranked queries.
-    const sql = `${POST_JOIN_SELECT}
-      ORDER BY p.engagement_score DESC, p.created_at DESC, p.id DESC
-      LIMIT ? OFFSET ?`;
-    const rowsRes = await c.env.DB.prepare(sql).bind(limit + 1, offset).all<PostJoinedRow>();
+    let sql = POST_JOIN_SELECT;
+    const binds: unknown[] = [];
+    if (safety.hiddenInFeeds.size > 0) {
+      const hidden = Array.from(safety.hiddenInFeeds);
+      sql += ` WHERE p.author_id NOT IN (${hidden.map(() => "?").join(", ")})`;
+      binds.push(...hidden);
+    }
+    sql += ` ORDER BY p.engagement_score DESC, p.created_at DESC, p.id DESC LIMIT ? OFFSET ?`;
+    binds.push(limit + 1, offset);
+    const rowsRes = await c.env.DB.prepare(sql).bind(...binds).all<PostJoinedRow>();
     const hasMore = rowsRes.results.length > limit;
     const page = hasMore ? rowsRes.results.slice(0, limit) : rowsRes.results;
 
     return c.json({
-      posts: await hydrateFeedPosts(c.env.DB, page, c.get("authUser")?.id ?? null),
+      posts: await hydrateFeedPosts(c.env.DB, page, viewerId),
       hasMore,
       nextOffset: hasMore ? offset + page.length : null,
     });
@@ -108,6 +139,7 @@ export function createFeedRoutes(): Hono<AppBindings> {
 
   const handlePersonalFeed = async (c: Context<AppBindings>, includeSelf: boolean) => {
     const authUser = c.get("authUser")!;
+    const safety = await loadViewerSafety(c.env.DB, authUser.id);
     const limit = Math.min(Math.max(Number.parseInt(c.req.query("limit") ?? "20", 10) || 20, 1), 50);
     const cursor = decodeCursor(c.req.query("cursor"));
 
@@ -117,7 +149,9 @@ export function createFeedRoutes(): Hono<AppBindings> {
       .bind(authUser.id)
       .all<{ following_id: string }>();
 
-    const authorIds = followsRes.results.map((r) => r.following_id);
+    const authorIds = followsRes.results
+      .map((r) => r.following_id)
+      .filter((id) => !safety.hiddenInFeeds.has(id));
     if (includeSelf) {
       authorIds.push(authUser.id);
     }

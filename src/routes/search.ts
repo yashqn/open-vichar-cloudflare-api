@@ -8,6 +8,7 @@ import {
   type PostJoinedRow,
   type UserRow,
 } from "../db/queries.js";
+import { loadViewerSafety } from "../db/safety.js";
 import { optionalAuth } from "../security/auth-middleware.js";
 import type { AppBindings } from "../types.js";
 
@@ -42,6 +43,7 @@ export function createSearchRoutes(): Hono<AppBindings> {
     const type = c.req.query("type") ?? "all";
     const limit = Math.min(Math.max(Number.parseInt(c.req.query("limit") ?? "20", 10) || 20, 1), 50);
     const viewerId = c.get("authUser")?.id ?? null;
+    const safety = await loadViewerSafety(c.env.DB, viewerId);
 
     let users: ReturnType<typeof toPublicUser>[] = [];
     let posts: ReturnType<typeof toPublicPost>[] = [];
@@ -56,18 +58,19 @@ export function createSearchRoutes(): Hono<AppBindings> {
         .bind(pattern, pattern, limit)
         .all<UserRow>();
 
+      const visibleUsers = rowsRes.results.filter((u) => !safety.blockedEitherWay.has(u.id));
       const followingIds = new Set<string>();
-      if (viewerId !== null && rowsRes.results.length > 0) {
-        const ph = rowsRes.results.map(() => "?").join(", ");
+      if (viewerId !== null && visibleUsers.length > 0) {
+        const ph = visibleUsers.map(() => "?").join(", ");
         const fRes = await c.env.DB.prepare(
           `SELECT following_id FROM follows WHERE follower_id = ? AND following_id IN (${ph})`,
         )
-          .bind(viewerId, ...rowsRes.results.map((u) => u.id))
+          .bind(viewerId, ...visibleUsers.map((u) => u.id))
           .all<{ following_id: string }>();
         for (const r of fRes.results) followingIds.add(r.following_id);
       }
 
-      users = rowsRes.results.map((u) =>
+      users = visibleUsers.map((u) =>
         toPublicUser(u, viewerId !== null ? followingIds.has(u.id) : undefined),
       );
     }
@@ -116,6 +119,10 @@ export function createSearchRoutes(): Hono<AppBindings> {
             .bind(...binds)
             .all<PostJoinedRow>();
           matchedRows = rowsRes.results;
+        }
+
+        if (safety.hiddenInFeeds.size > 0) {
+          matchedRows = matchedRows.filter((row) => !safety.hiddenInFeeds.has(row.author_id));
         }
 
         const [eng, quotedMap] = await Promise.all([

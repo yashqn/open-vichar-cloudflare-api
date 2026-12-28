@@ -11,6 +11,7 @@ import {
   type PostJoinedRow,
   type UserRow,
 } from "../db/queries.js";
+import { isBlockedBetween } from "../db/safety.js";
 import {
   enforceRateLimit,
   optionalAuth,
@@ -18,6 +19,7 @@ import {
   resolveUserAuthorization,
 } from "../security/auth-middleware.js";
 import {
+  clearAuthCookies,
   getAccessTtlSeconds,
   getRefreshTtlSeconds,
   writeAccessCookie,
@@ -31,7 +33,11 @@ import {
   signAccessToken,
   verifyPassword,
 } from "../security/crypto.js";
-import { changePasswordBodySchema, updateProfileBodySchema } from "../security/sanitize.js";
+import {
+  changePasswordBodySchema,
+  deleteAccountBodySchema,
+  updateProfileBodySchema,
+} from "../security/sanitize.js";
 import { detectCountryFromRequest } from "../security/geo.js";
 import type { AppBindings } from "../types.js";
 
@@ -381,6 +387,109 @@ export function createUserRoutes(): Hono<AppBindings> {
     });
   });
 
+  // Safety management: list blocked and muted accounts
+  app.get("/me/safety", requireAuth, async (c) => {
+    const authUser = c.get("authUser")!;
+    const [blockedRes, mutedRes] = await Promise.all([
+      c.env.DB.prepare(
+        `SELECT u.* FROM user_blocks b
+         INNER JOIN users u ON u.id = b.blocked_id
+         WHERE b.blocker_id = ?
+         ORDER BY b.created_at DESC LIMIT 100`,
+      )
+        .bind(authUser.id)
+        .all<UserRow>(),
+      c.env.DB.prepare(
+        `SELECT u.* FROM user_mutes m
+         INNER JOIN users u ON u.id = m.muted_id
+         WHERE m.muter_id = ?
+         ORDER BY m.created_at DESC LIMIT 100`,
+      )
+        .bind(authUser.id)
+        .all<UserRow>(),
+    ]);
+    return c.json({
+      blockedUsers: blockedRes.results.map((u) => toPublicUser(u, false, { isBlocked: true })),
+      mutedUsers: mutedRes.results.map((u) => toPublicUser(u, undefined, { isMuted: true })),
+    });
+  });
+
+  // Self-service permanent account deletion
+  app.delete("/me", requireAuth, async (c) => {
+    const authUser = c.get("authUser")!;
+    if (!(await enforceRateLimit(c, "auth:delete-account", 5, 3600, authUser.id))) {
+      return c.json({ error: "Too many account deletion attempts. Please try again later." }, 429);
+    }
+
+    const body: unknown = await c.req.json().catch(() => null);
+    const parsed = deleteAccountBodySchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json(
+        { error: "Validation failed.", details: parsed.error.issues.map((i) => i.message) },
+        400,
+      );
+    }
+
+    const user = await c.env.DB.prepare("SELECT * FROM users WHERE id = ?")
+      .bind(authUser.id)
+      .first<UserRow>();
+    if (user === null) {
+      return c.json({ error: "User not found." }, 404);
+    }
+
+    const normalizedConfirm = parsed.data.confirmUsername.replace(/^@/, "").toLowerCase();
+    if (normalizedConfirm !== user.username_lower) {
+      return c.json({ error: "Confirmation username does not match your handle." }, 400);
+    }
+
+    // If a password was provided, verify it; for non-Google accounts, require the password.
+    const googleLinked = await c.env.DB.prepare(
+      "SELECT 1 AS ok FROM users WHERE id = ? AND google_sub IS NOT NULL",
+    )
+      .bind(user.id)
+      .first();
+    if (parsed.data.password && parsed.data.password.length > 0) {
+      const ok = await verifyPassword(user.password_hash, parsed.data.password);
+      if (!ok) {
+        return c.json({ error: "Password is incorrect." }, 400);
+      }
+    } else if (googleLinked === null) {
+      return c.json({ error: "Current password is required to delete your account." }, 400);
+    }
+
+    // Prevent deleting the last active Platform Admin so the platform is never orphaned.
+    const authz = await resolveUserAuthorization(c.env.DB, user.id);
+    if (authz?.isAdmin) {
+      const adminCountRes = await c.env.DB.prepare(
+        `SELECT COUNT(DISTINCT u.id) AS cnt
+         FROM users u
+         INNER JOIN user_roles ur ON ur.user_id = u.id
+         INNER JOIN roles r ON r.id = ur.role_id
+         WHERE u.suspended = 0 AND r.permissions_json LIKE '%"platform:admin"%'`,
+      ).first<{ cnt: number }>();
+      if ((adminCountRes?.cnt ?? 0) <= 1) {
+        return c.json(
+          { error: "Cannot delete the last active Platform Admin. Assign another admin first." },
+          400,
+        );
+      }
+    }
+
+    // Clean up R2 avatar/cover media objects before cascading the user row deletion.
+    if (c.env.MEDIA_BUCKET !== undefined) {
+      for (const mediaUrl of [user.avatar_url, user.cover_url]) {
+        const m = mediaUrl ? /^\/api\/media\/([a-fA-F0-9]{24})$/.exec(mediaUrl) : null;
+        if (m?.[1]) {
+          await c.env.MEDIA_BUCKET.delete(`media/${m[1]}`).catch(() => undefined);
+        }
+      }
+    }
+
+    await c.env.DB.prepare("DELETE FROM users WHERE id = ?").bind(user.id).run();
+    clearAuthCookies(c);
+    return c.json({ ok: true });
+  });
+
   // Public profile lookup
   app.get("/:username", optionalAuth, async (c) => {
     const username = c.req.param("username") ?? "";
@@ -393,38 +502,63 @@ export function createUserRoutes(): Hono<AppBindings> {
     }
 
     const isOwner = viewerId === user.id;
-    const [repostsRes, replyRepostsRes, repliesRes, likesRes, bookmarksRes, replyBookmarksRes, followRow] =
-      await Promise.all([
-        c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM shares WHERE user_id = ?")
-          .bind(user.id)
-          .first<{ cnt: number }>(),
-        c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM comment_reposts WHERE user_id = ?")
-          .bind(user.id)
-          .first<{ cnt: number }>(),
-        c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM comments WHERE author_id = ?")
-          .bind(user.id)
-          .first<{ cnt: number }>(),
-        isOwner
-          ? c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM likes WHERE user_id = ?")
-              .bind(user.id)
-              .first<{ cnt: number }>()
-          : Promise.resolve(null),
-        isOwner
-          ? c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM bookmarks WHERE user_id = ?")
-              .bind(user.id)
-              .first<{ cnt: number }>()
-          : Promise.resolve(null),
-        isOwner
-          ? c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM comment_bookmarks WHERE user_id = ?")
-              .bind(user.id)
-              .first<{ cnt: number }>()
-          : Promise.resolve(null),
-        viewerId !== null && !isOwner
-          ? c.env.DB.prepare("SELECT 1 AS ok FROM follows WHERE follower_id = ? AND following_id = ?")
-              .bind(viewerId, user.id)
-              .first()
-          : Promise.resolve(null),
-      ]);
+    const [
+      repostsRes,
+      replyRepostsRes,
+      repliesRes,
+      likesRes,
+      bookmarksRes,
+      replyBookmarksRes,
+      followRow,
+      blockOutRow,
+      blockInRow,
+      muteOutRow,
+    ] = await Promise.all([
+      c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM shares WHERE user_id = ?")
+        .bind(user.id)
+        .first<{ cnt: number }>(),
+      c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM comment_reposts WHERE user_id = ?")
+        .bind(user.id)
+        .first<{ cnt: number }>(),
+      c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM comments WHERE author_id = ?")
+        .bind(user.id)
+        .first<{ cnt: number }>(),
+      isOwner
+        ? c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM likes WHERE user_id = ?")
+            .bind(user.id)
+            .first<{ cnt: number }>()
+        : Promise.resolve(null),
+      isOwner
+        ? c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM bookmarks WHERE user_id = ?")
+            .bind(user.id)
+            .first<{ cnt: number }>()
+        : Promise.resolve(null),
+      isOwner
+        ? c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM comment_bookmarks WHERE user_id = ?")
+            .bind(user.id)
+            .first<{ cnt: number }>()
+        : Promise.resolve(null),
+      viewerId !== null && !isOwner
+        ? c.env.DB.prepare("SELECT 1 AS ok FROM follows WHERE follower_id = ? AND following_id = ?")
+            .bind(viewerId, user.id)
+            .first()
+        : Promise.resolve(null),
+      viewerId !== null && !isOwner
+        ? c.env.DB.prepare("SELECT 1 AS ok FROM user_blocks WHERE blocker_id = ? AND blocked_id = ?")
+            .bind(viewerId, user.id)
+            .first()
+        : Promise.resolve(null),
+      viewerId !== null && !isOwner
+        ? c.env.DB.prepare("SELECT 1 AS ok FROM user_blocks WHERE blocker_id = ? AND blocked_id = ?")
+            .bind(user.id, viewerId)
+            .first()
+        : Promise.resolve(null),
+      viewerId !== null && !isOwner
+        ? c.env.DB.prepare("SELECT 1 AS ok FROM user_mutes WHERE muter_id = ? AND muted_id = ?")
+            .bind(viewerId, user.id)
+            .first()
+        : Promise.resolve(null),
+    ]);
 
     const authz = isOwner ? await resolveUserAuthorization(c.env.DB, user.id) : null;
     return c.json({
@@ -436,6 +570,13 @@ export function createUserRoutes(): Hono<AppBindings> {
           ? {
               likesCount: likesRes?.cnt ?? 0,
               bookmarksCount: (bookmarksRes?.cnt ?? 0) + (replyBookmarksRes?.cnt ?? 0),
+            }
+          : {}),
+        ...(viewerId !== null && !isOwner
+          ? {
+              isBlocked: blockOutRow !== null,
+              isMuted: muteOutRow !== null,
+              blockedByTarget: blockInRow !== null,
             }
           : {}),
         ...(authz ? { roles: authz.roles, permissions: authz.permissions } : {}),
@@ -774,6 +915,9 @@ export function createUserRoutes(): Hono<AppBindings> {
   app.post("/:username/follow", requireAuth, async (c) => {
     const username = c.req.param("username") ?? "";
     const authUser = c.get("authUser")!;
+    if (!(await enforceRateLimit(c, "write:follow", 60, 600, authUser.id))) {
+      return c.json({ error: "Too many follow actions. Please slow down." }, 429);
+    }
     const target = await c.env.DB.prepare("SELECT * FROM users WHERE username_lower = ?")
       .bind(username.toLowerCase())
       .first<UserRow>();
@@ -782,6 +926,9 @@ export function createUserRoutes(): Hono<AppBindings> {
     }
     if (target.id === authUser.id) {
       return c.json({ error: "You cannot follow yourself." }, 400);
+    }
+    if (await isBlockedBetween(c.env.DB, authUser.id, target.id)) {
+      return c.json({ error: "You cannot follow this account." }, 403);
     }
 
     const res = await c.env.DB.prepare(
@@ -843,6 +990,119 @@ export function createUserRoutes(): Hono<AppBindings> {
       .bind(target.id)
       .first<UserRow>();
     return c.json({ following: false, user: toPublicUser(updated ?? target, false) });
+  });
+
+  // Block / Unblock user (automatically breaks follows in both directions)
+  app.post("/:username/block", requireAuth, async (c) => {
+    const username = c.req.param("username") ?? "";
+    const authUser = c.get("authUser")!;
+    if (!(await enforceRateLimit(c, "write:safety", 60, 600, authUser.id))) {
+      return c.json({ error: "Too many safety actions. Please slow down." }, 429);
+    }
+    const target = await c.env.DB.prepare("SELECT * FROM users WHERE username_lower = ?")
+      .bind(username.toLowerCase())
+      .first<UserRow>();
+    if (target === null) {
+      return c.json({ error: "User not found." }, 404);
+    }
+    if (target.id === authUser.id) {
+      return c.json({ error: "You cannot block yourself." }, 400);
+    }
+
+    await c.env.DB.prepare(
+      "INSERT OR IGNORE INTO user_blocks (blocker_id, blocked_id, created_at) VALUES (?, ?, ?)",
+    )
+      .bind(authUser.id, target.id, new Date().toISOString())
+      .run();
+
+    // Remove any existing follows in either direction and sync counters.
+    const [delOut, delIn] = await Promise.all([
+      c.env.DB.prepare("DELETE FROM follows WHERE follower_id = ? AND following_id = ?")
+        .bind(authUser.id, target.id)
+        .run(),
+      c.env.DB.prepare("DELETE FROM follows WHERE follower_id = ? AND following_id = ?")
+        .bind(target.id, authUser.id)
+        .run(),
+    ]);
+    if ((delOut.meta.changes ?? 0) > 0) {
+      await Promise.all([
+        c.env.DB.prepare("UPDATE users SET following_count = MAX(0, following_count - 1) WHERE id = ?")
+          .bind(authUser.id)
+          .run(),
+        c.env.DB.prepare("UPDATE users SET followers_count = MAX(0, followers_count - 1) WHERE id = ?")
+          .bind(target.id)
+          .run(),
+      ]);
+    }
+    if ((delIn.meta.changes ?? 0) > 0) {
+      await Promise.all([
+        c.env.DB.prepare("UPDATE users SET following_count = MAX(0, following_count - 1) WHERE id = ?")
+          .bind(target.id)
+          .run(),
+        c.env.DB.prepare("UPDATE users SET followers_count = MAX(0, followers_count - 1) WHERE id = ?")
+          .bind(authUser.id)
+          .run(),
+      ]);
+    }
+
+    const updated = await c.env.DB.prepare("SELECT * FROM users WHERE id = ?")
+      .bind(target.id)
+      .first<UserRow>();
+    return c.json({ blocked: true, user: toPublicUser(updated ?? target, false, { isBlocked: true }) });
+  });
+
+  app.delete("/:username/block", requireAuth, async (c) => {
+    const username = c.req.param("username") ?? "";
+    const authUser = c.get("authUser")!;
+    const target = await c.env.DB.prepare("SELECT * FROM users WHERE username_lower = ?")
+      .bind(username.toLowerCase())
+      .first<UserRow>();
+    if (target === null) {
+      return c.json({ error: "User not found." }, 404);
+    }
+    await c.env.DB.prepare("DELETE FROM user_blocks WHERE blocker_id = ? AND blocked_id = ?")
+      .bind(authUser.id, target.id)
+      .run();
+    return c.json({ blocked: false, user: toPublicUser(target, false, { isBlocked: false }) });
+  });
+
+  // Mute / Unmute user (hides posts, replies & notifications without unfollowing or notifying)
+  app.post("/:username/mute", requireAuth, async (c) => {
+    const username = c.req.param("username") ?? "";
+    const authUser = c.get("authUser")!;
+    if (!(await enforceRateLimit(c, "write:safety", 60, 600, authUser.id))) {
+      return c.json({ error: "Too many safety actions. Please slow down." }, 429);
+    }
+    const target = await c.env.DB.prepare("SELECT * FROM users WHERE username_lower = ?")
+      .bind(username.toLowerCase())
+      .first<UserRow>();
+    if (target === null) {
+      return c.json({ error: "User not found." }, 404);
+    }
+    if (target.id === authUser.id) {
+      return c.json({ error: "You cannot mute yourself." }, 400);
+    }
+    await c.env.DB.prepare(
+      "INSERT OR IGNORE INTO user_mutes (muter_id, muted_id, created_at) VALUES (?, ?, ?)",
+    )
+      .bind(authUser.id, target.id, new Date().toISOString())
+      .run();
+    return c.json({ muted: true, user: toPublicUser(target, undefined, { isMuted: true }) });
+  });
+
+  app.delete("/:username/mute", requireAuth, async (c) => {
+    const username = c.req.param("username") ?? "";
+    const authUser = c.get("authUser")!;
+    const target = await c.env.DB.prepare("SELECT * FROM users WHERE username_lower = ?")
+      .bind(username.toLowerCase())
+      .first<UserRow>();
+    if (target === null) {
+      return c.json({ error: "User not found." }, 404);
+    }
+    await c.env.DB.prepare("DELETE FROM user_mutes WHERE muter_id = ? AND muted_id = ?")
+      .bind(authUser.id, target.id)
+      .run();
+    return c.json({ muted: false, user: toPublicUser(target, undefined, { isMuted: false }) });
   });
 
   return app;
