@@ -73,7 +73,6 @@ export function createPostRoutes(): Hono<AppBindings> {
 
     const postId = generateId();
     const nowIso = new Date().toISOString();
-    const imageUrl = parsed.data.imageUrl ?? null;
     const quotedPostId = parsed.data.quotedPostId ?? null;
     const quotedCommentId = parsed.data.quotedCommentId ?? null;
 
@@ -107,10 +106,10 @@ export function createPostRoutes(): Hono<AppBindings> {
     }
 
     await c.env.DB.prepare(
-      `INSERT INTO posts (id, author_id, content, image_url, likes_count, comments_count, shares_count, quoted_post_id, quoted_comment_id, created_at)
-       VALUES (?, ?, ?, ?, 0, 0, 0, ?, ?, ?)`,
+      `INSERT INTO posts (id, author_id, content, likes_count, comments_count, shares_count, quoted_post_id, quoted_comment_id, created_at)
+       VALUES (?, ?, ?, 0, 0, 0, ?, ?, ?)`,
     )
-      .bind(postId, authUser.id, parsed.data.content, imageUrl, quotedPostId, quotedCommentId, nowIso)
+      .bind(postId, authUser.id, parsed.data.content, quotedPostId, quotedCommentId, nowIso)
       .run();
     await c.env.DB.prepare("UPDATE users SET posts_count = posts_count + 1 WHERE id = ?")
       .bind(authUser.id)

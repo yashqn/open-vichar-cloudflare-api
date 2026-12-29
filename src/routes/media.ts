@@ -153,58 +153,6 @@ export function createMediaRoutes(): Hono<AppBindings> {
   registerUpload("avatar");
   registerUpload("cover");
 
-  // Single-image attachment upload for posts (PNG/JPEG/WebP <= 2 MiB, R2-first, rate-limited).
-  app.post("/media/post-image", requireAuth, async (c) => {
-    const authUser = c.get("authUser")!;
-    if (!(await enforceRateLimit(c, "write:post-image", 20, 3600, authUser.id))) {
-      return c.json({ error: "Too many post image uploads. Please try again later." }, 429);
-    }
-
-    let bytes: Uint8Array;
-    try {
-      const form = await c.req.formData();
-      const file = form.get("file");
-      if (!(file instanceof File)) {
-        return c.json({ error: "Image file is required." }, 400);
-      }
-      if (file.size > MAX_IMAGE_BYTES) {
-        return c.json({ error: "Image must be 2 MiB or smaller." }, 413);
-      }
-      bytes = new Uint8Array(await file.arrayBuffer());
-    } catch {
-      return c.json(
-        { error: "Invalid multipart upload. Send a single PNG, JPEG, or WebP image (max 2 MiB)." },
-        400,
-      );
-    }
-
-    const contentType = detectImageContentType(bytes);
-    if (contentType === null) {
-      return c.json(
-        { error: "Unsupported image format. Only PNG, JPEG, and WebP images are allowed." },
-        400,
-      );
-    }
-
-    const mediaId = generateId();
-    const nowIso = new Date().toISOString();
-
-    if (c.env.MEDIA_BUCKET !== undefined) {
-      await c.env.MEDIA_BUCKET.put(r2MediaKey(mediaId), bytes, {
-        httpMetadata: { contentType },
-        customMetadata: { ownerId: authUser.id, kind: "post", uploadedAt: nowIso },
-      });
-    } else {
-      await c.env.DB.prepare(
-        "INSERT INTO media (id, owner_id, kind, content_type, size, data, created_at) VALUES (?, ?, 'post', ?, ?, ?, ?)",
-      )
-        .bind(mediaId, authUser.id, contentType, bytes.byteLength, bytes, nowIso)
-        .run();
-    }
-
-    return c.json({ id: mediaId, url: `/api/media/${mediaId}` }, 201);
-  });
-
   // Immutable binary image delivery (R2 first when bound, transparent fallback to D1).
   app.get("/media/:id", async (c) => {
     const id = c.req.param("id");

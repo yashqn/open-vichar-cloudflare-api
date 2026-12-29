@@ -227,15 +227,6 @@ export const createPostBodySchema = z
         (clean) => clean.length <= MAX_POST_LENGTH,
         `Post content must be at most ${String(MAX_POST_LENGTH)} characters.`,
       ),
-    imageUrl: z
-      .union([
-        z.null(),
-        z
-          .string()
-          .trim()
-          .regex(/^\/api\/media\/[a-fA-F0-9]{24}$/, "Invalid uploaded image reference."),
-      ])
-      .optional(),
     quotedPostId: z.string().trim().min(1).max(64).optional(),
     quotedCommentId: z.string().trim().min(1).max(64).optional(),
   })
