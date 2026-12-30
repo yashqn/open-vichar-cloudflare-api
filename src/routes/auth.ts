@@ -24,7 +24,13 @@ import {
   verifyPassword,
 } from "../security/crypto.js";
 import { awardXpAndSyncBadges } from "../security/gamification.js";
-import { consumeInviteCode, loadInviteSettings, validateInviteCode } from "../security/invites.js";
+import {
+  loadInviteSettings,
+  recordInviteRedemption,
+  releaseInviteCodeSlot,
+  reserveInviteCodeSlot,
+  validateInviteCode,
+} from "../security/invites.js";
 import {
   forgotPasswordBodySchema,
   loginBodySchema,
@@ -167,39 +173,50 @@ export function createAuthRoutes(): Hono<AppBindings> {
     let invitedByUserId: string | null = null;
     let inviteCodeUsed: string | null = null;
     if (inviteSettings.inviteOnlyEnabled || hasProvidedInvite) {
-      const consumed = await consumeInviteCode(c.env.DB, inviteCode, userId);
-      if (!consumed.ok) {
+      const reserved = await reserveInviteCodeSlot(c.env.DB, inviteCode);
+      if (!reserved.ok) {
         return c.json(
-          { error: consumed.error ?? "Invite code is no longer valid.", code: "INVITE_REQUIRED" },
+          { error: reserved.error ?? "Invite code is no longer valid.", code: "INVITE_REQUIRED" },
           403,
         );
       }
-      invitedByUserId = consumed.inviterUserId;
-      inviteCodeUsed = consumed.code;
+      invitedByUserId = reserved.inviterUserId;
+      inviteCodeUsed = reserved.code;
     }
 
-    await c.env.DB.prepare(
-      `INSERT INTO users (
-         id, username, username_lower, display_name, bio, country, email, email_lower, email_verified,
-         invited_by_user_id, invite_code_used, password_hash, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
-    )
-      .bind(
-        userId,
-        username,
-        usernameLower,
-        displayName,
-        bio,
-        detectedCountry,
-        email ?? null,
-        email ?? null,
-        invitedByUserId,
-        inviteCodeUsed,
-        passwordHash,
-        nowIso,
-        nowIso,
+    try {
+      await c.env.DB.prepare(
+        `INSERT INTO users (
+           id, username, username_lower, display_name, bio, country, email, email_lower, email_verified,
+           invited_by_user_id, invite_code_used, password_hash, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
       )
-      .run();
+        .bind(
+          userId,
+          username,
+          usernameLower,
+          displayName,
+          bio,
+          detectedCountry,
+          email ?? null,
+          email ?? null,
+          invitedByUserId,
+          inviteCodeUsed,
+          passwordHash,
+          nowIso,
+          nowIso,
+        )
+        .run();
+    } catch (err) {
+      if (inviteCodeUsed !== null) {
+        await releaseInviteCodeSlot(c.env.DB, inviteCodeUsed);
+      }
+      throw err;
+    }
+
+    if (inviteCodeUsed !== null) {
+      await recordInviteRedemption(c.env.DB, inviteCodeUsed, userId);
+    }
 
     // Automatically assign the built-in Platform Admin role if username is listed in ADMIN_USERNAMES.
     if (getConfiguredAdmins(c.env.ADMIN_USERNAMES).includes(usernameLower)) {

@@ -150,11 +150,14 @@ export async function validateInviteCode(
   return { valid: true, code, row, inviterUsername };
 }
 
-/** Atomically consumes 1 slot on a valid invite code and records the redemption. */
-export async function consumeInviteCode(
+/**
+ * Atomically reserves 1 slot on a valid invite code BEFORE inserting the new user row.
+ * Call `recordInviteRedemption` after the user row exists (to satisfy the `users(id)` FK),
+ * or `releaseInviteCodeSlot` if user creation fails.
+ */
+export async function reserveInviteCodeSlot(
   db: D1Database,
   rawCode: string | null | undefined,
-  redeemedByUserId: string,
 ): Promise<{ ok: boolean; code: string; inviterUserId: string | null; error?: string }> {
   const check = await validateInviteCode(db, rawCode);
   if (!check.valid || check.row === undefined) {
@@ -186,18 +189,38 @@ export async function consumeInviteCode(
     };
   }
 
-  await db
-    .prepare(
-      "INSERT INTO invite_redemptions (id, code, redeemed_by_user_id, created_at) VALUES (?, ?, ?, ?)",
-    )
-    .bind(generateId(), check.code, redeemedByUserId, nowIso)
-    .run();
-
   return {
     ok: true,
     code: check.code,
     inviterUserId: check.row.creator_user_id,
   };
+}
+
+/** Releases a previously reserved invite slot if user insertion fails. */
+export async function releaseInviteCodeSlot(db: D1Database, code: string): Promise<void> {
+  await db
+    .prepare(
+      `UPDATE invite_codes
+       SET used_count = CASE WHEN used_count > 0 THEN used_count - 1 ELSE 0 END
+       WHERE code = ?`,
+    )
+    .bind(code)
+    .run()
+    .catch(() => undefined);
+}
+
+/** Records a completed invite redemption AFTER the new user row has been inserted in `users`. */
+export async function recordInviteRedemption(
+  db: D1Database,
+  code: string,
+  redeemedByUserId: string,
+): Promise<void> {
+  await db
+    .prepare(
+      "INSERT INTO invite_redemptions (id, code, redeemed_by_user_id, created_at) VALUES (?, ?, ?, ?)",
+    )
+    .bind(generateId(), code, redeemedByUserId, new Date().toISOString())
+    .run();
 }
 
 /** Counts member-generated invite codes minted by a user during the current UTC day. */

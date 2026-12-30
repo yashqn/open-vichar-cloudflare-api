@@ -16,7 +16,13 @@ import {
   timingSafeEqualBytes,
 } from "../security/crypto.js";
 import { detectCountryFromRequest } from "../security/geo.js";
-import { consumeInviteCode, loadInviteSettings, normalizeInviteCode } from "../security/invites.js";
+import {
+  loadInviteSettings,
+  normalizeInviteCode,
+  recordInviteRedemption,
+  releaseInviteCodeSlot,
+  reserveInviteCodeSlot,
+} from "../security/invites.js";
 import { sanitizePlainText } from "../security/sanitize.js";
 import type { AppBindings } from "../types.js";
 
@@ -364,17 +370,17 @@ export function createGoogleAuthRoutes(): Hono<AppBindings> {
       if (!storedState.invite_code) {
         return c.redirect("/register?oauth_error=invite_required", 302);
       }
-      const consumed = await consumeInviteCode(c.env.DB, storedState.invite_code, userId);
-      if (!consumed.ok) {
+      const reserved = await reserveInviteCodeSlot(c.env.DB, storedState.invite_code);
+      if (!reserved.ok) {
         return c.redirect("/register?oauth_error=invite_invalid", 302);
       }
-      invitedByUserId = consumed.inviterUserId;
-      inviteCodeUsed = consumed.code;
+      invitedByUserId = reserved.inviterUserId;
+      inviteCodeUsed = reserved.code;
     } else if (storedState.invite_code) {
-      const consumed = await consumeInviteCode(c.env.DB, storedState.invite_code, userId);
-      if (consumed.ok) {
-        invitedByUserId = consumed.inviterUserId;
-        inviteCodeUsed = consumed.code;
+      const reserved = await reserveInviteCodeSlot(c.env.DB, storedState.invite_code);
+      if (reserved.ok) {
+        invitedByUserId = reserved.inviterUserId;
+        inviteCodeUsed = reserved.code;
       }
     }
 
@@ -384,30 +390,41 @@ export function createGoogleAuthRoutes(): Hono<AppBindings> {
     // Non-PBKDF2 sentinel prevents password login until the user explicitly sets a password via reset.
     const oauthPasswordSentinel = `google_oauth$${generateOpaqueToken()}`;
 
-    await c.env.DB.prepare(
-      `INSERT INTO users (
-         id, username, username_lower, display_name, bio, country, email, email_lower,
-         email_verified, avatar_url, invited_by_user_id, invite_code_used, password_hash, google_id, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    )
-      .bind(
-        userId,
-        username,
-        usernameLower,
-        displayName,
-        detectedCountry,
-        googleEmail,
-        googleEmail,
-        googleEmail !== null && googleEmailVerified ? 1 : 0,
-        googleAvatar,
-        invitedByUserId,
-        inviteCodeUsed,
-        oauthPasswordSentinel,
-        googleSub,
-        nowIso,
-        nowIso,
+    try {
+      await c.env.DB.prepare(
+        `INSERT INTO users (
+           id, username, username_lower, display_name, bio, country, email, email_lower,
+           email_verified, avatar_url, invited_by_user_id, invite_code_used, password_hash, google_id, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run();
+        .bind(
+          userId,
+          username,
+          usernameLower,
+          displayName,
+          detectedCountry,
+          googleEmail,
+          googleEmail,
+          googleEmail !== null && googleEmailVerified ? 1 : 0,
+          googleAvatar,
+          invitedByUserId,
+          inviteCodeUsed,
+          oauthPasswordSentinel,
+          googleSub,
+          nowIso,
+          nowIso,
+        )
+        .run();
+    } catch (err) {
+      if (inviteCodeUsed !== null) {
+        await releaseInviteCodeSlot(c.env.DB, inviteCodeUsed);
+      }
+      throw err;
+    }
+
+    if (inviteCodeUsed !== null) {
+      await recordInviteRedemption(c.env.DB, inviteCodeUsed, userId);
+    }
 
     if (getConfiguredAdmins(c.env.ADMIN_USERNAMES).includes(usernameLower)) {
       await c.env.DB.prepare(
