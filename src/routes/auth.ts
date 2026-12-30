@@ -23,6 +23,7 @@ import {
   verifyCodeHash,
   verifyPassword,
 } from "../security/crypto.js";
+import { awardXpAndSyncBadges } from "../security/gamification.js";
 import {
   forgotPasswordBodySchema,
   loginBodySchema,
@@ -581,6 +582,10 @@ export function createAuthRoutes(): Hono<AppBindings> {
     )
       .bind(token.email_lower, token.email_lower, nowIso, authUser.id)
       .run();
+
+    await awardXpAndSyncBadges(c.env.DB, authUser.id, 30, { touchStreak: true }).catch(
+      () => undefined,
+    );
 
     const updated = await c.env.DB.prepare("SELECT * FROM users WHERE id = ?")
       .bind(authUser.id)

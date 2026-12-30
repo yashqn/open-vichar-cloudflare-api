@@ -22,6 +22,7 @@ import {
 } from "../security/auth-middleware.js";
 import { enforceWriteQuota } from "../security/write-limits.js";
 import { generateId } from "../security/crypto.js";
+import { awardXpAndSyncBadges } from "../security/gamification.js";
 import { hasPermission } from "../security/permissions.js";
 import {
   createCommentBodySchema,
@@ -162,6 +163,14 @@ export function createPostRoutes(): Hono<AppBindings> {
       excludeIds: notifiedIds,
     });
 
+    // Award XP + update streak + unlock eligible badges (non-fatal).
+    await awardXpAndSyncBadges(c.env.DB, authUser.id, isQuoteRepost ? 15 : 20, {
+      touchStreak: true,
+    }).catch(() => undefined);
+    if (quotedAuthorId !== null && quotedAuthorId !== authUser.id) {
+      await awardXpAndSyncBadges(c.env.DB, quotedAuthorId, 8).catch(() => undefined);
+    }
+
     const post = await loadHydratedPost(c.env.DB, postId, authUser.id);
     return c.json({ post }, 201);
   });
@@ -263,6 +272,12 @@ export function createPostRoutes(): Hono<AppBindings> {
           postId,
           postSnippet: postRow.content,
         });
+        await awardXpAndSyncBadges(c.env.DB, authUser.id, 0, { touchStreak: true }).catch(
+          () => undefined,
+        );
+        if (postRow.author_id !== authUser.id) {
+          await awardXpAndSyncBadges(c.env.DB, postRow.author_id, 5).catch(() => undefined);
+        }
       }
     }
 
@@ -327,6 +342,12 @@ export function createPostRoutes(): Hono<AppBindings> {
           postId,
           postSnippet: postRow.content,
         });
+        await awardXpAndSyncBadges(c.env.DB, authUser.id, 0, { touchStreak: true }).catch(
+          () => undefined,
+        );
+        if (postRow.author_id !== authUser.id) {
+          await awardXpAndSyncBadges(c.env.DB, postRow.author_id, 8).catch(() => undefined);
+        }
       }
     }
     const post = await loadHydratedPost(c.env.DB, postId, authUser.id);
@@ -379,6 +400,9 @@ export function createPostRoutes(): Hono<AppBindings> {
       )
         .bind(postId, authUser.id, new Date().toISOString())
         .run();
+      await awardXpAndSyncBadges(c.env.DB, authUser.id, 0, { touchStreak: true }).catch(
+        () => undefined,
+      );
     }
     const post = await loadHydratedPost(c.env.DB, postId, authUser.id);
     return c.json({ post });
@@ -587,6 +611,10 @@ export function createPostRoutes(): Hono<AppBindings> {
       commentSnippet: parsed.data.content,
       excludeIds: notifiedIds,
     });
+
+    await awardXpAndSyncBadges(c.env.DB, authUser.id, 10, { touchStreak: true }).catch(
+      () => undefined,
+    );
 
     const createdRow = await c.env.DB.prepare(
       `SELECT cm.id, cm.post_id, cm.parent_comment_id, cm.parent_author_username, cm.depth,

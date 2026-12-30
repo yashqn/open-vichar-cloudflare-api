@@ -25,6 +25,7 @@ import {
   writeAccessCookie,
   writeAuthCookies,
 } from "../security/cookies.js";
+import { awardXpAndSyncBadges } from "../security/gamification.js";
 import {
   generateId,
   generateOpaqueToken,
@@ -968,6 +969,7 @@ export function createUserRoutes(): Hono<AppBindings> {
           type: "follow",
         }),
       ]);
+      await awardXpAndSyncBadges(c.env.DB, target.id, 10).catch(() => undefined);
     }
     const updated = await c.env.DB.prepare("SELECT * FROM users WHERE id = ?")
       .bind(target.id)

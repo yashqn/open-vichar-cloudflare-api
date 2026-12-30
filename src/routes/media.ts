@@ -2,6 +2,7 @@ import { Hono } from "hono";
 import { toPublicUser, type UserRow } from "../db/queries.js";
 import { enforceRateLimit, requireAuth, resolveUserAuthorization } from "../security/auth-middleware.js";
 import { generateId } from "../security/crypto.js";
+import { resolveUserAbilities } from "../security/gamification.js";
 import { detectImageContentType, MAX_IMAGE_BYTES } from "../security/sanitize.js";
 import type { AppBindings } from "../types.js";
 
@@ -32,6 +33,31 @@ export function createMediaRoutes(): Hono<AppBindings> {
 
     app.post(`/users/me/${kind}`, requireAuth, async (c) => {
       const authUser = c.get("authUser")!;
+      const abilities = await resolveUserAbilities(
+        c.env.DB,
+        authUser.id,
+        authUser.isVerified === true,
+      );
+      if (kind === "avatar" && !abilities.canUploadAvatar) {
+        return c.json(
+          {
+            error:
+              "Profile pictures are unlocked for Verified accounts or members with the Portrait Bearer badge (verify your email or publish 3 Vichars & reach Level 2 in Quests).",
+            code: "AVATAR_LOCKED",
+          },
+          403,
+        );
+      }
+      if (kind === "cover" && !abilities.canUploadCover) {
+        return c.json(
+          {
+            error:
+              "Cover pictures are unlocked for Verified accounts or members with the Canvas Weaver badge (reach Level 3 with 5 Vichars & 5 Replies in Quests).",
+            code: "COVER_LOCKED",
+          },
+          403,
+        );
+      }
       if (!(await enforceRateLimit(c, "write:media", 10, 3600, authUser.id))) {
         return c.json({ error: "Too many image uploads. Please try again later." }, 429);
       }

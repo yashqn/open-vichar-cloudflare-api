@@ -1,4 +1,5 @@
 import type { Permission } from "../security/permissions.js";
+import { resolveLevelFromXp } from "../security/gamification.js";
 import { extractMentionedUsernames } from "../security/sanitize.js";
 import { base64UrlEncode, generateId } from "../security/crypto.js";
 import type { RoleSummary } from "../types.js";
@@ -31,6 +32,9 @@ export interface UserRow {
   followers_count: number;
   following_count: number;
   posts_count: number;
+  xp?: number;
+  streak_days?: number;
+  longest_streak_days?: number;
   created_at: string;
   updated_at: string;
 }
@@ -155,6 +159,10 @@ export function toPublicUser(
     ...(extras?.blockedByTarget !== undefined ? { blockedByTarget: extras.blockedByTarget } : {}),
     isVerified: row.is_verified === 1,
     verifiedAt: row.is_verified === 1 ? (row.verified_at ?? row.updated_at ?? row.created_at) : null,
+    xp: row.xp ?? 0,
+    level: resolveLevelFromXp(row.xp ?? 0).level,
+    levelTitle: resolveLevelFromXp(row.xp ?? 0).title,
+    streakDays: row.streak_days ?? 0,
     suspended: row.suspended === 1,
     suspendedReason: row.suspended_reason ?? null,
     createdAt: row.created_at,
