@@ -505,7 +505,6 @@ export function createUserRoutes(): Hono<AppBindings> {
     const [
       repostsRes,
       quoteRepostsRes,
-      replyRepostsRes,
       repliesRes,
       likesRes,
       bookmarksRes,
@@ -521,9 +520,6 @@ export function createUserRoutes(): Hono<AppBindings> {
       c.env.DB.prepare(
         "SELECT COUNT(*) AS cnt FROM posts WHERE author_id = ? AND (quoted_post_id IS NOT NULL OR quoted_comment_id IS NOT NULL)",
       )
-        .bind(user.id)
-        .first<{ cnt: number }>(),
-      c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM comment_reposts WHERE user_id = ?")
         .bind(user.id)
         .first<{ cnt: number }>(),
       c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM comments WHERE author_id = ?")
@@ -570,8 +566,7 @@ export function createUserRoutes(): Hono<AppBindings> {
     return c.json({
       user: toPublicUser(user, viewerId !== null ? followRow !== null : undefined, {
         includePrivateEmail: isOwner,
-        repostsCount:
-          (repostsRes?.cnt ?? 0) + (quoteRepostsRes?.cnt ?? 0) + (replyRepostsRes?.cnt ?? 0),
+        repostsCount: (repostsRes?.cnt ?? 0) + (quoteRepostsRes?.cnt ?? 0),
         repliesCount: repliesRes?.cnt ?? 0,
         ...(isOwner
           ? {
