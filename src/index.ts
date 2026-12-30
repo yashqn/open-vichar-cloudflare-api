@@ -5,6 +5,7 @@ import { createAuthRoutes } from "./routes/auth.js";
 import { createFeedRoutes } from "./routes/feeds.js";
 import { createGamificationRoutes } from "./routes/gamification.js";
 import { createGoogleAuthRoutes } from "./routes/google-auth.js";
+import { createInviteRoutes } from "./routes/invites.js";
 import { createMediaRoutes } from "./routes/media.js";
 import { createNotificationRoutes } from "./routes/notifications.js";
 import { createPostRoutes } from "./routes/posts.js";
@@ -115,6 +116,7 @@ app.route("/api/notifications", createNotificationRoutes());
 app.route("/api/reports", createReportRoutes());
 app.route("/api/analytics", createAnalyticsRoutes());
 app.route("/api/gamification", createGamificationRoutes());
+app.route("/api/invites", createInviteRoutes());
 app.route("/api/admin", createAdminRoutes());
 
 app.notFound((c) => c.json({ error: "Endpoint not found." }, 404));

@@ -35,6 +35,8 @@ export interface UserRow {
   xp?: number;
   streak_days?: number;
   longest_streak_days?: number;
+  invited_by_user_id?: string | null;
+  invite_code_used?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -126,6 +128,7 @@ export function toPublicUser(
     isBlocked?: boolean;
     isMuted?: boolean;
     blockedByTarget?: boolean;
+    invitedByUsername?: string | null;
   },
 ) {
   return {
@@ -157,6 +160,7 @@ export function toPublicUser(
     ...(extras?.isBlocked !== undefined ? { isBlocked: extras.isBlocked } : {}),
     ...(extras?.isMuted !== undefined ? { isMuted: extras.isMuted } : {}),
     ...(extras?.blockedByTarget !== undefined ? { blockedByTarget: extras.blockedByTarget } : {}),
+    ...(extras?.invitedByUsername !== undefined ? { invitedByUsername: extras.invitedByUsername } : {}),
     isVerified: row.is_verified === 1,
     verifiedAt: row.is_verified === 1 ? (row.verified_at ?? row.updated_at ?? row.created_at) : null,
     xp: row.xp ?? 0,

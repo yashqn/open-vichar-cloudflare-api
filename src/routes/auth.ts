@@ -24,6 +24,7 @@ import {
   verifyPassword,
 } from "../security/crypto.js";
 import { awardXpAndSyncBadges } from "../security/gamification.js";
+import { consumeInviteCode, loadInviteSettings, validateInviteCode } from "../security/invites.js";
 import {
   forgotPasswordBodySchema,
   loginBodySchema,
@@ -120,10 +121,27 @@ export function createAuthRoutes(): Hono<AppBindings> {
       return c.json({ error: turnstile.error }, 403);
     }
 
-    const { username, password, email } = parsed.data;
+    const { username, password, email, inviteCode } = parsed.data;
     const usernameLower = username.toLowerCase();
     const displayName = sanitizePlainText(parsed.data.displayName ?? username) || username;
     const bio = sanitizePlainText(parsed.data.bio ?? "");
+
+    const inviteSettings = await loadInviteSettings(c.env.DB);
+    const hasProvidedInvite = (inviteCode ?? "").trim().length > 0;
+    if (inviteSettings.inviteOnlyEnabled) {
+      const check = await validateInviteCode(c.env.DB, inviteCode);
+      if (!check.valid) {
+        return c.json(
+          { error: check.error ?? "A valid invite code is required to join Vcharr.", code: "INVITE_REQUIRED" },
+          403,
+        );
+      }
+    } else if (hasProvidedInvite) {
+      const check = await validateInviteCode(c.env.DB, inviteCode);
+      if (!check.valid) {
+        return c.json({ error: check.error ?? "Invalid invite code." }, 400);
+      }
+    }
 
     const existingUsername = await c.env.DB.prepare("SELECT id FROM users WHERE username_lower = ?")
       .bind(usernameLower)
@@ -146,11 +164,25 @@ export function createAuthRoutes(): Hono<AppBindings> {
     const nowIso = new Date().toISOString();
     const detectedCountry = detectCountryFromRequest(c.req.raw);
 
+    let invitedByUserId: string | null = null;
+    let inviteCodeUsed: string | null = null;
+    if (inviteSettings.inviteOnlyEnabled || hasProvidedInvite) {
+      const consumed = await consumeInviteCode(c.env.DB, inviteCode, userId);
+      if (!consumed.ok) {
+        return c.json(
+          { error: consumed.error ?? "Invite code is no longer valid.", code: "INVITE_REQUIRED" },
+          403,
+        );
+      }
+      invitedByUserId = consumed.inviterUserId;
+      inviteCodeUsed = consumed.code;
+    }
+
     await c.env.DB.prepare(
       `INSERT INTO users (
          id, username, username_lower, display_name, bio, country, email, email_lower, email_verified,
-         password_hash, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+         invited_by_user_id, invite_code_used, password_hash, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
     )
       .bind(
         userId,
@@ -161,6 +193,8 @@ export function createAuthRoutes(): Hono<AppBindings> {
         detectedCountry,
         email ?? null,
         email ?? null,
+        invitedByUserId,
+        inviteCodeUsed,
         passwordHash,
         nowIso,
         nowIso,

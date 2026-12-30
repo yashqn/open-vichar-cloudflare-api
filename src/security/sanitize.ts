@@ -189,6 +189,7 @@ export const registerBodySchema = z
       .union([z.literal(""), emailSchema])
       .transform((val) => (val === "" ? undefined : val))
       .optional(),
+    inviteCode: z.string().trim().max(48).optional(),
     turnstileToken: z.string().trim().max(2048).optional(),
   })
   .strict();

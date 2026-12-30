@@ -563,12 +563,20 @@ export function createUserRoutes(): Hono<AppBindings> {
         : Promise.resolve(null),
     ]);
 
-    const authz = isOwner ? await resolveUserAuthorization(c.env.DB, user.id) : null;
+    const [authz, inviterRow] = await Promise.all([
+      isOwner ? resolveUserAuthorization(c.env.DB, user.id) : Promise.resolve(null),
+      user.invited_by_user_id
+        ? c.env.DB.prepare("SELECT username FROM users WHERE id = ?")
+            .bind(user.invited_by_user_id)
+            .first<{ username: string }>()
+        : Promise.resolve(null),
+    ]);
     return c.json({
       user: toPublicUser(user, viewerId !== null ? followRow !== null : undefined, {
         includePrivateEmail: isOwner,
         repostsCount: (repostsRes?.cnt ?? 0) + (quoteRepostsRes?.cnt ?? 0),
         repliesCount: repliesRes?.cnt ?? 0,
+        invitedByUsername: inviterRow?.username ?? null,
         ...(isOwner
           ? {
               likesCount: likesRes?.cnt ?? 0,

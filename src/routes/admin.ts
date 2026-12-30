@@ -16,7 +16,15 @@ import {
 } from "../security/auth-middleware.js";
 import { generateId } from "../security/crypto.js";
 import { fetchGa4AnalyticsReport } from "../security/ga4.js";
+import {
+  buildInviteEmailHtml,
+  generateInviteCode,
+  loadInviteSettings,
+  normalizeInviteCode,
+  type InviteCodeRow,
+} from "../security/invites.js";
 import { ALL_PERMISSIONS, PERMISSION_CATALOG, type Permission } from "../security/permissions.js";
+import { sendTransactionalEmail } from "../security/smtp-gmail.js";
 import {
   assignUserRolesBodySchema,
   createRoleBodySchema,
@@ -116,34 +124,48 @@ export function createAdminRoutes(): Hono<AppBindings> {
   });
 
   app.get("/stats", requireAuth, requireAnyPermission(["stats:read"]), async (c) => {
-    const [users, verifiedUsers, posts, comments, likes, reposts, roles, suspended, openReports, logs] =
-      await Promise.all([
-        c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM users").first<{ cnt: number }>(),
-        c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM users WHERE is_verified = 1").first<{
-          cnt: number;
-        }>(),
-        c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM posts").first<{ cnt: number }>(),
-        c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM comments").first<{ cnt: number }>(),
-        c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM likes").first<{ cnt: number }>(),
-        c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM shares").first<{ cnt: number }>(),
-        c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM roles").first<{ cnt: number }>(),
-        c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM users WHERE suspended = 1").first<{
-          cnt: number;
-        }>(),
-        c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM reports WHERE status = 'open'").first<{
-          cnt: number;
-        }>(),
-        c.env.DB.prepare("SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 30").all<{
-          id: string;
-          actor_id: string;
-          actor_username: string;
-          action: string;
-          target_type: "role" | "user" | "post" | "comment" | "report" | "platform";
-          target_id: string | null;
-          summary: string;
-          created_at: string;
-        }>(),
-      ]);
+    const [
+      users,
+      verifiedUsers,
+      posts,
+      comments,
+      likes,
+      reposts,
+      roles,
+      suspended,
+      openReports,
+      pendingWaitlist,
+      logs,
+    ] = await Promise.all([
+      c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM users").first<{ cnt: number }>(),
+      c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM users WHERE is_verified = 1").first<{
+        cnt: number;
+      }>(),
+      c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM posts").first<{ cnt: number }>(),
+      c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM comments").first<{ cnt: number }>(),
+      c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM likes").first<{ cnt: number }>(),
+      c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM shares").first<{ cnt: number }>(),
+      c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM roles").first<{ cnt: number }>(),
+      c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM users WHERE suspended = 1").first<{
+        cnt: number;
+      }>(),
+      c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM reports WHERE status = 'open'").first<{
+        cnt: number;
+      }>(),
+      c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM waitlist_entries WHERE status = 'pending'")
+        .first<{ cnt: number }>()
+        .catch(() => null),
+      c.env.DB.prepare("SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 30").all<{
+        id: string;
+        actor_id: string;
+        actor_username: string;
+        action: string;
+        target_type: "role" | "user" | "post" | "comment" | "report" | "platform";
+        target_id: string | null;
+        summary: string;
+        created_at: string;
+      }>(),
+    ]);
 
     return c.json({
       stats: {
@@ -156,6 +178,7 @@ export function createAdminRoutes(): Hono<AppBindings> {
         rolesCount: roles?.cnt ?? 0,
         suspendedUsersCount: suspended?.cnt ?? 0,
         openReportsCount: openReports?.cnt ?? 0,
+        pendingWaitlistCount: pendingWaitlist?.cnt ?? 0,
       },
       recentAuditLogs: logs.results.map((l) => ({
         id: l.id,
@@ -1364,6 +1387,368 @@ export function createAdminRoutes(): Hono<AppBindings> {
       });
 
       return c.json({ ok: true, measurementId: normalized, updatedAt: nowIso });
+    },
+  );
+
+  // Invite-Only Settings, Scoped Launch Codes & Waitlist Management
+  app.get("/invites", requireAuth, requireAnyPermission(["stats:read"]), async (c) => {
+    const waitlistFilter = c.req.query("status") ?? "pending";
+    const allowedStatuses = new Set(["pending", "approved", "dismissed", "all"]);
+    const statusFilter = allowedStatuses.has(waitlistFilter) ? waitlistFilter : "pending";
+
+    const [settings, codeRows, waitlistRows, counts] = await Promise.all([
+      loadInviteSettings(c.env.DB),
+      c.env.DB.prepare(
+        `SELECT ic.*, u.username AS creator_username
+         FROM invite_codes ic
+         LEFT JOIN users u ON u.id = ic.creator_user_id
+         ORDER BY ic.created_at DESC
+         LIMIT 80`,
+      )
+        .all<InviteCodeRow & { creator_username: string | null }>()
+        .catch(() => ({ results: [] as (InviteCodeRow & { creator_username: string | null })[] })),
+      (statusFilter === "all"
+        ? c.env.DB.prepare("SELECT * FROM waitlist_entries ORDER BY created_at DESC LIMIT 80").all<{
+            id: string;
+            email: string;
+            note: string | null;
+            country: string | null;
+            status: "pending" | "approved" | "dismissed";
+            invite_code: string | null;
+            reviewed_by: string | null;
+            created_at: string;
+            updated_at: string;
+          }>()
+        : c.env.DB.prepare(
+            "SELECT * FROM waitlist_entries WHERE status = ? ORDER BY created_at DESC LIMIT 80",
+          )
+            .bind(statusFilter)
+            .all<{
+              id: string;
+              email: string;
+              note: string | null;
+              country: string | null;
+              status: "pending" | "approved" | "dismissed";
+              invite_code: string | null;
+              reviewed_by: string | null;
+              created_at: string;
+              updated_at: string;
+            }>()
+      ).catch(() => ({ results: [] })),
+      Promise.all([
+        c.env.DB.prepare(
+          "SELECT COUNT(*) AS cnt FROM invite_codes WHERE revoked = 0 AND used_count < max_uses",
+        )
+          .first<{ cnt: number }>()
+          .catch(() => null),
+        c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM invite_redemptions")
+          .first<{ cnt: number }>()
+          .catch(() => null),
+        c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM waitlist_entries WHERE status = 'pending'")
+          .first<{ cnt: number }>()
+          .catch(() => null),
+      ]),
+    ]);
+
+    return c.json({
+      settings,
+      counts: {
+        activeCodes: counts[0]?.cnt ?? 0,
+        totalRedemptions: counts[1]?.cnt ?? 0,
+        pendingWaitlist: counts[2]?.cnt ?? 0,
+      },
+      codes: codeRows.results.map((r) => ({
+        code: r.code,
+        creatorUsername: r.creator_username ?? (r.is_admin_code === 1 ? "Admin" : null),
+        isAdminCode: r.is_admin_code === 1,
+        maxUses: r.max_uses,
+        usedCount: r.used_count,
+        targetEmail: r.target_email,
+        note: r.note,
+        revoked: r.revoked === 1,
+        expiresAt: r.expires_at,
+        createdAt: r.created_at,
+        lastUsedAt: r.last_used_at,
+      })),
+      waitlist: waitlistRows.results.map((w) => ({
+        id: w.id,
+        email: w.email,
+        note: w.note,
+        country: w.country,
+        status: w.status,
+        inviteCode: w.invite_code,
+        reviewedBy: w.reviewed_by,
+        createdAt: w.created_at,
+        updatedAt: w.updated_at,
+      })),
+    });
+  });
+
+  app.put(
+    "/invites/settings",
+    requireAuth,
+    requireAnyPermission(["platform:admin"]),
+    async (c) => {
+      const authz = c.get("authz")!;
+      const body = (await c.req.json().catch(() => null)) as {
+        inviteOnlyEnabled?: unknown;
+        regularPerDay?: unknown;
+        verifiedPerDay?: unknown;
+      } | null;
+
+      const current = await loadInviteSettings(c.env.DB);
+      const nextEnabled =
+        typeof body?.inviteOnlyEnabled === "boolean"
+          ? body.inviteOnlyEnabled
+          : current.inviteOnlyEnabled;
+      const rawRegular =
+        typeof body?.regularPerDay === "number" ? Math.floor(body.regularPerDay) : current.regularPerDay;
+      const rawVerified =
+        typeof body?.verifiedPerDay === "number" ? Math.floor(body.verifiedPerDay) : current.verifiedPerDay;
+
+      if (!Number.isInteger(rawRegular) || rawRegular < 0 || rawRegular > 100) {
+        return c.json({ error: "Regular member daily invites must be between 0 and 100." }, 400);
+      }
+      if (!Number.isInteger(rawVerified) || rawVerified < 0 || rawVerified > 200) {
+        return c.json({ error: "Verified member daily invites must be between 0 and 200." }, 400);
+      }
+
+      const nowIso = new Date().toISOString();
+      await Promise.all([
+        c.env.DB.prepare(
+          "INSERT OR REPLACE INTO platform_settings (key, value, updated_at) VALUES ('invite_only_enabled', ?, ?)",
+        )
+          .bind(nextEnabled ? "1" : "0", nowIso)
+          .run(),
+        c.env.DB.prepare(
+          "INSERT OR REPLACE INTO platform_settings (key, value, updated_at) VALUES ('invites_per_day_regular', ?, ?)",
+        )
+          .bind(String(rawRegular), nowIso)
+          .run(),
+        c.env.DB.prepare(
+          "INSERT OR REPLACE INTO platform_settings (key, value, updated_at) VALUES ('invites_per_day_verified', ?, ?)",
+        )
+          .bind(String(rawVerified), nowIso)
+          .run(),
+      ]);
+
+      await recordAuditLog(c.env.DB, {
+        actorId: authz.userId,
+        actorUsername: authz.username,
+        action: "platform.invite_settings",
+        targetType: "platform",
+        targetId: null,
+        summary: `@${authz.username} updated invite settings (inviteOnly=${String(nextEnabled)}, regular=${String(rawRegular)}/day, verified=${String(rawVerified)}/day)`,
+      });
+
+      return c.json({
+        ok: true,
+        settings: {
+          inviteOnlyEnabled: nextEnabled,
+          regularPerDay: rawRegular,
+          verifiedPerDay: rawVerified,
+        },
+      });
+    },
+  );
+
+  app.post(
+    "/invites/codes",
+    requireAuth,
+    requireAnyPermission(["platform:admin"]),
+    async (c) => {
+      const authz = c.get("authz")!;
+      const body = (await c.req.json().catch(() => null)) as {
+        code?: unknown;
+        maxUses?: unknown;
+        note?: unknown;
+        expiresInDays?: unknown;
+      } | null;
+
+      const customCode =
+        typeof body?.code === "string" && body.code.trim().length > 0
+          ? normalizeInviteCode(body.code)
+          : "";
+      if (customCode.length > 0 && customCode.length < 4) {
+        return c.json({ error: "Custom invite code must be at least 4 characters (A-Z, 0-9, -, _)." }, 400);
+      }
+
+      const maxUses =
+        typeof body?.maxUses === "number" && Number.isFinite(body.maxUses)
+          ? Math.min(1000, Math.max(1, Math.floor(body.maxUses)))
+          : 1;
+      const note =
+        typeof body?.note === "string" && body.note.trim().length > 0
+          ? body.note.trim().slice(0, 140)
+          : null;
+      const expiresInDays =
+        typeof body?.expiresInDays === "number" && Number.isFinite(body.expiresInDays) && body.expiresInDays > 0
+          ? Math.min(365, Math.floor(body.expiresInDays))
+          : null;
+
+      const code = customCode || generateInviteCode("VCHARR");
+      const existing = await c.env.DB.prepare("SELECT code FROM invite_codes WHERE code = ?")
+        .bind(code)
+        .first();
+      if (existing !== null) {
+        return c.json({ error: `Invite code "${code}" already exists.` }, 409);
+      }
+
+      const now = new Date();
+      const nowIso = now.toISOString();
+      const expiresAt =
+        expiresInDays !== null ? new Date(now.getTime() + expiresInDays * 86_400_000).toISOString() : null;
+
+      await c.env.DB.prepare(
+        `INSERT INTO invite_codes (code, creator_user_id, is_admin_code, max_uses, used_count, note, revoked, expires_at, created_at)
+         VALUES (?, ?, 1, ?, 0, ?, 0, ?, ?)`,
+      )
+        .bind(code, authz.userId, maxUses, note, expiresAt, nowIso)
+        .run();
+
+      await recordAuditLog(c.env.DB, {
+        actorId: authz.userId,
+        actorUsername: authz.username,
+        action: "invites.create_code",
+        targetType: "platform",
+        targetId: code,
+        summary: `@${authz.username} created invite code ${code} (${String(maxUses)} max uses)`,
+      });
+
+      return c.json(
+        {
+          code: {
+            code,
+            creatorUsername: authz.username,
+            isAdminCode: true,
+            maxUses,
+            usedCount: 0,
+            targetEmail: null,
+            note,
+            revoked: false,
+            expiresAt,
+            createdAt: nowIso,
+            lastUsedAt: null,
+          },
+        },
+        201,
+      );
+    },
+  );
+
+  app.delete(
+    "/invites/codes/:code",
+    requireAuth,
+    requireAnyPermission(["platform:admin"]),
+    async (c) => {
+      const authz = c.get("authz")!;
+      const code = normalizeInviteCode(c.req.param("code"));
+      const res = await c.env.DB.prepare("UPDATE invite_codes SET revoked = 1 WHERE code = ?")
+        .bind(code)
+        .run();
+      if ((res.meta.changes ?? 0) === 0) {
+        return c.json({ error: "Invite code not found." }, 404);
+      }
+      await recordAuditLog(c.env.DB, {
+        actorId: authz.userId,
+        actorUsername: authz.username,
+        action: "invites.revoke_code",
+        targetType: "platform",
+        targetId: code,
+        summary: `@${authz.username} revoked invite code ${code}`,
+      });
+      return c.json({ ok: true, code });
+    },
+  );
+
+  app.post(
+    "/invites/waitlist/:id/approve",
+    requireAuth,
+    requireAnyPermission(["platform:admin"]),
+    async (c) => {
+      const authz = c.get("authz")!;
+      const entryId = c.req.param("id") ?? "";
+      const entry = await c.env.DB.prepare("SELECT * FROM waitlist_entries WHERE id = ?")
+        .bind(entryId)
+        .first<{
+          id: string;
+          email: string;
+          status: string;
+          invite_code: string | null;
+        }>();
+      if (entry === null) {
+        return c.json({ error: "Waitlist entry not found." }, 404);
+      }
+
+      const nowIso = new Date().toISOString();
+      const code = entry.invite_code ?? generateInviteCode("VCHARR");
+
+      if (!entry.invite_code) {
+        await c.env.DB.prepare(
+          `INSERT INTO invite_codes (code, creator_user_id, is_admin_code, max_uses, used_count, target_email, note, revoked, created_at)
+           VALUES (?, ?, 1, 1, 0, ?, ?, 0, ?)`,
+        )
+          .bind(code, authz.userId, entry.email, `Waitlist approval for ${entry.email}`, nowIso)
+          .run();
+      }
+
+      await c.env.DB.prepare(
+        "UPDATE waitlist_entries SET status = 'approved', invite_code = ?, reviewed_by = ?, updated_at = ? WHERE id = ?",
+      )
+        .bind(code, authz.username, nowIso, entry.id)
+        .run();
+
+      const inviteUrl = `https://open-vichar.pages.dev/register?invite=${encodeURIComponent(code)}`;
+      let emailDelivered = false;
+      let emailError: string | undefined;
+      try {
+        const res = await sendTransactionalEmail(c.env, {
+          to: entry.email,
+          subject: "Your Vcharr invite code is ready",
+          text: `Welcome to Vcharr! Your personal single-use invite code is ${code}. Join here: ${inviteUrl}`,
+          html: buildInviteEmailHtml({ code, inviteUrl }),
+        });
+        emailDelivered = res.delivered;
+      } catch (err: unknown) {
+        emailError = err instanceof Error ? err.message : "Email delivery failed.";
+      }
+
+      await recordAuditLog(c.env.DB, {
+        actorId: authz.userId,
+        actorUsername: authz.username,
+        action: "waitlist.approve",
+        targetType: "platform",
+        targetId: entry.id,
+        summary: `@${authz.username} approved waitlist applicant ${entry.email} with code ${code}`,
+      });
+
+      return c.json({
+        ok: true,
+        id: entry.id,
+        code,
+        inviteUrl,
+        emailDelivered,
+        ...(emailError ? { emailError } : {}),
+      });
+    },
+  );
+
+  app.delete(
+    "/invites/waitlist/:id",
+    requireAuth,
+    requireAnyPermission(["platform:admin"]),
+    async (c) => {
+      const authz = c.get("authz")!;
+      const entryId = c.req.param("id") ?? "";
+      const res = await c.env.DB.prepare(
+        "UPDATE waitlist_entries SET status = 'dismissed', reviewed_by = ?, updated_at = ? WHERE id = ?",
+      )
+        .bind(authz.username, new Date().toISOString(), entryId)
+        .run();
+      if ((res.meta.changes ?? 0) === 0) {
+        return c.json({ error: "Waitlist entry not found." }, 404);
+      }
+      return c.json({ ok: true, id: entryId });
     },
   );
 

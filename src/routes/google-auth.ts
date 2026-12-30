@@ -16,6 +16,7 @@ import {
   timingSafeEqualBytes,
 } from "../security/crypto.js";
 import { detectCountryFromRequest } from "../security/geo.js";
+import { consumeInviteCode, loadInviteSettings, normalizeInviteCode } from "../security/invites.js";
 import { sanitizePlainText } from "../security/sanitize.js";
 import type { AppBindings } from "../types.js";
 
@@ -153,6 +154,7 @@ export function createGoogleAuthRoutes(): Hono<AppBindings> {
     }
 
     const mode = c.req.query("mode") === "register" ? "register" : "login";
+    const inviteCode = normalizeInviteCode(c.req.query("invite")) || null;
     const origin = new URL(c.req.url).origin;
     const redirectUri = `${origin}/api/auth/google/callback`;
 
@@ -170,9 +172,9 @@ export function createGoogleAuthRoutes(): Hono<AppBindings> {
     // Opportunistically prune expired states and persist the new single-use PKCE state.
     await c.env.DB.prepare("DELETE FROM oauth_states WHERE expires_at <= ?").bind(nowIso).run();
     await c.env.DB.prepare(
-      "INSERT INTO oauth_states (state, code_verifier, mode, expires_at, created_at) VALUES (?, ?, ?, ?, ?)",
+      "INSERT INTO oauth_states (state, code_verifier, mode, invite_code, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)",
     )
-      .bind(state, codeVerifier, mode, expiresAt, nowIso)
+      .bind(state, codeVerifier, mode, inviteCode, expiresAt, nowIso)
       .run();
 
     setCookie(c, OAUTH_STATE_COOKIE, state, {
@@ -227,10 +229,16 @@ export function createGoogleAuthRoutes(): Hono<AppBindings> {
     }
 
     const storedState = await c.env.DB.prepare(
-      "SELECT state, code_verifier, mode, expires_at FROM oauth_states WHERE state = ?",
+      "SELECT state, code_verifier, mode, invite_code, expires_at FROM oauth_states WHERE state = ?",
     )
       .bind(state)
-      .first<{ state: string; code_verifier: string; mode: string; expires_at: string }>();
+      .first<{
+        state: string;
+        code_verifier: string;
+        mode: string;
+        invite_code: string | null;
+        expires_at: string;
+      }>();
 
     // Delete state immediately so every authorization callback is strictly single-use.
     await c.env.DB.prepare("DELETE FROM oauth_states WHERE state = ?").bind(state).run();
@@ -346,8 +354,30 @@ export function createGoogleAuthRoutes(): Hono<AppBindings> {
       }
     }
 
-    // 5. Auto-provision a brand new Open Vichar account for first-time Google sign-ins/sign-ups.
+    // 5. Auto-provision a brand new Vcharr account for first-time Google sign-ins/sign-ups.
+    const inviteSettings = await loadInviteSettings(c.env.DB);
     const userId = generateId();
+    let invitedByUserId: string | null = null;
+    let inviteCodeUsed: string | null = null;
+
+    if (inviteSettings.inviteOnlyEnabled) {
+      if (!storedState.invite_code) {
+        return c.redirect("/register?oauth_error=invite_required", 302);
+      }
+      const consumed = await consumeInviteCode(c.env.DB, storedState.invite_code, userId);
+      if (!consumed.ok) {
+        return c.redirect("/register?oauth_error=invite_invalid", 302);
+      }
+      invitedByUserId = consumed.inviterUserId;
+      inviteCodeUsed = consumed.code;
+    } else if (storedState.invite_code) {
+      const consumed = await consumeInviteCode(c.env.DB, storedState.invite_code, userId);
+      if (consumed.ok) {
+        invitedByUserId = consumed.inviterUserId;
+        inviteCodeUsed = consumed.code;
+      }
+    }
+
     const username = await generateUniqueUsername(c.env.DB, googleEmail, googleName);
     const usernameLower = username.toLowerCase();
     const displayName = googleName && googleName.length > 0 ? googleName : username;
@@ -357,8 +387,8 @@ export function createGoogleAuthRoutes(): Hono<AppBindings> {
     await c.env.DB.prepare(
       `INSERT INTO users (
          id, username, username_lower, display_name, bio, country, email, email_lower,
-         email_verified, avatar_url, password_hash, google_id, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         email_verified, avatar_url, invited_by_user_id, invite_code_used, password_hash, google_id, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
       .bind(
         userId,
@@ -370,6 +400,8 @@ export function createGoogleAuthRoutes(): Hono<AppBindings> {
         googleEmail,
         googleEmail !== null && googleEmailVerified ? 1 : 0,
         googleAvatar,
+        invitedByUserId,
+        inviteCodeUsed,
         oauthPasswordSentinel,
         googleSub,
         nowIso,
