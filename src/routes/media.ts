@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import { z } from "zod";
 import { toPublicUser, type UserRow } from "../db/queries.js";
 import { enforceRateLimit, requireAuth, resolveUserAuthorization } from "../security/auth-middleware.js";
 import { generateId } from "../security/crypto.js";
@@ -12,6 +13,27 @@ function extractMediaId(url: string | null | undefined): string | null {
   const match = /^\/api\/media\/([a-fA-F0-9]{24})$/.exec(url);
   return match?.[1] ?? null;
 }
+
+const AVATAR_PERSONA_IDS = [
+  "sage",
+  "stargazer",
+  "owl",
+  "phoenix",
+  "fox",
+  "whale",
+  "crane",
+  "tiger",
+  "banyan",
+  "peacock",
+  "cat",
+  "lantern",
+] as const;
+
+const setAvatarPersonaBodySchema = z
+  .object({
+    personaId: z.union([z.null(), z.enum(AVATAR_PERSONA_IDS)]),
+  })
+  .strict();
 
 function r2MediaKey(mediaId: string): string {
   return `media/${mediaId}`;
@@ -178,6 +200,60 @@ export function createMediaRoutes(): Hono<AppBindings> {
 
   registerUpload("avatar");
   registerUpload("cover");
+
+  // Allows ANY authenticated user (including unverified members) to select a Vcharr Avatar Persona
+  // or revert to their automatic handle-derived persona (`personaId: null`).
+  app.put("/users/me/avatar-persona", requireAuth, async (c) => {
+    const authUser = c.get("authUser")!;
+    if (!(await enforceRateLimit(c, "write:persona", 30, 3600, authUser.id))) {
+      return c.json({ error: "Too many avatar persona changes. Please wait a moment." }, 429);
+    }
+
+    const body: unknown = await c.req.json().catch(() => null);
+    const parsed = setAvatarPersonaBodySchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json(
+        { error: "Validation failed.", details: parsed.error.issues.map((i) => i.message) },
+        400,
+      );
+    }
+
+    const existing = await c.env.DB.prepare("SELECT * FROM users WHERE id = ?")
+      .bind(authUser.id)
+      .first<UserRow>();
+    if (existing === null) {
+      return c.json({ error: "User not found." }, 404);
+    }
+
+    const nextAvatarUrl =
+      parsed.data.personaId !== null ? `persona:${parsed.data.personaId}` : null;
+    const previousId = extractMediaId(existing.avatar_url);
+
+    await c.env.DB.prepare("UPDATE users SET avatar_url = ?, updated_at = ? WHERE id = ?")
+      .bind(nextAvatarUrl, new Date().toISOString(), authUser.id)
+      .run();
+
+    if (previousId !== null) {
+      if (c.env.MEDIA_BUCKET !== undefined) {
+        await c.env.MEDIA_BUCKET.delete(r2MediaKey(previousId)).catch(() => undefined);
+      }
+      await c.env.DB.prepare("DELETE FROM media WHERE id = ? AND owner_id = ?")
+        .bind(previousId, authUser.id)
+        .run();
+    }
+
+    const updated = await c.env.DB.prepare("SELECT * FROM users WHERE id = ?")
+      .bind(authUser.id)
+      .first<UserRow>();
+    const authz = await resolveUserAuthorization(c.env.DB, authUser.id);
+    return c.json({
+      user: toPublicUser(updated ?? existing, undefined, {
+        includePrivateEmail: true,
+        roles: authz?.roles ?? [],
+        permissions: authz?.permissions ?? [],
+      }),
+    });
+  });
 
   // Immutable binary image delivery (R2 first when bound, transparent fallback to D1).
   app.get("/media/:id", async (c) => {
