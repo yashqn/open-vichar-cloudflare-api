@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import { createAdminRoutes } from "./routes/admin.js";
+import { createAnalyticsRoutes } from "./routes/analytics.js";
 import { createAuthRoutes } from "./routes/auth.js";
 import { createFeedRoutes } from "./routes/feeds.js";
 import { createGoogleAuthRoutes } from "./routes/google-auth.js";
@@ -111,6 +112,7 @@ app.route("/api", createMediaRoutes());
 app.route("/api/search", createSearchRoutes());
 app.route("/api/notifications", createNotificationRoutes());
 app.route("/api/reports", createReportRoutes());
+app.route("/api/analytics", createAnalyticsRoutes());
 app.route("/api/admin", createAdminRoutes());
 
 app.notFound((c) => c.json({ error: "Endpoint not found." }, 404));

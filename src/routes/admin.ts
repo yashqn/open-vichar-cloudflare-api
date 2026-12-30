@@ -15,6 +15,7 @@ import {
   resolveUsersRolesMap,
 } from "../security/auth-middleware.js";
 import { generateId } from "../security/crypto.js";
+import { fetchGa4AnalyticsReport } from "../security/ga4.js";
 import { ALL_PERMISSIONS, PERMISSION_CATALOG, type Permission } from "../security/permissions.js";
 import {
   assignUserRolesBodySchema,
@@ -115,9 +116,12 @@ export function createAdminRoutes(): Hono<AppBindings> {
   });
 
   app.get("/stats", requireAuth, requireAnyPermission(["stats:read"]), async (c) => {
-    const [users, posts, comments, likes, reposts, roles, suspended, openReports, logs] =
+    const [users, verifiedUsers, posts, comments, likes, reposts, roles, suspended, openReports, logs] =
       await Promise.all([
         c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM users").first<{ cnt: number }>(),
+        c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM users WHERE is_verified = 1").first<{
+          cnt: number;
+        }>(),
         c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM posts").first<{ cnt: number }>(),
         c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM comments").first<{ cnt: number }>(),
         c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM likes").first<{ cnt: number }>(),
@@ -144,6 +148,7 @@ export function createAdminRoutes(): Hono<AppBindings> {
     return c.json({
       stats: {
         usersCount: users?.cnt ?? 0,
+        verifiedUsersCount: verifiedUsers?.cnt ?? 0,
         postsCount: posts?.cnt ?? 0,
         commentsCount: comments?.cnt ?? 0,
         likesCount: likes?.cnt ?? 0,
@@ -1011,6 +1016,354 @@ export function createAdminRoutes(): Hono<AppBindings> {
         summary: `@${authz.username} cleared the curated Vichar of the Week`,
       });
       return c.json({ ok: true });
+    },
+  );
+
+  // Graphical Platform Metrics + Google Analytics 4 (GA4) Dashboard API
+  app.get("/analytics", requireAuth, requireAnyPermission(["stats:read"]), async (c) => {
+    const rawDays = Number.parseInt(c.req.query("days") ?? "7", 10);
+    const rangeDays = rawDays === 30 ? 30 : rawDays === 14 ? 14 : 7;
+
+    const now = new Date();
+    const todayUtc = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+    const periodStart = new Date(todayUtc.getTime() - (rangeDays - 1) * 86_400_000);
+    const prevStart = new Date(periodStart.getTime() - rangeDays * 86_400_000);
+    const periodStartIso = periodStart.toISOString();
+    const prevStartIso = prevStart.toISOString();
+    const realtimeCutoffIso = new Date(Date.now() - 30 * 60_000).toISOString();
+
+    const [
+      gaSettingRow,
+      ga4Report,
+      postsDaily,
+      commentsDaily,
+      likesDaily,
+      repostsDaily,
+      usersDaily,
+      prevCounts,
+      eventsDaily,
+      prevEvents,
+      eventsSources,
+      eventsPages,
+      eventsCountries,
+      userCountries,
+      realtimeEdge,
+    ] = await Promise.all([
+      c.env.DB.prepare("SELECT value FROM platform_settings WHERE key = 'ga4_measurement_id'").first<{
+        value: string | null;
+      }>(),
+      fetchGa4AnalyticsReport(c.env, rangeDays),
+      c.env.DB.prepare(
+        "SELECT substr(created_at, 1, 10) AS day, COUNT(*) AS cnt FROM posts WHERE created_at >= ? GROUP BY day",
+      )
+        .bind(periodStartIso)
+        .all<{ day: string; cnt: number }>(),
+      c.env.DB.prepare(
+        "SELECT substr(created_at, 1, 10) AS day, COUNT(*) AS cnt FROM comments WHERE created_at >= ? GROUP BY day",
+      )
+        .bind(periodStartIso)
+        .all<{ day: string; cnt: number }>(),
+      c.env.DB.prepare(
+        "SELECT substr(created_at, 1, 10) AS day, COUNT(*) AS cnt FROM likes WHERE created_at >= ? GROUP BY day",
+      )
+        .bind(periodStartIso)
+        .all<{ day: string; cnt: number }>(),
+      c.env.DB.prepare(
+        "SELECT substr(created_at, 1, 10) AS day, COUNT(*) AS cnt FROM shares WHERE created_at >= ? GROUP BY day",
+      )
+        .bind(periodStartIso)
+        .all<{ day: string; cnt: number }>(),
+      c.env.DB.prepare(
+        "SELECT substr(created_at, 1, 10) AS day, COUNT(*) AS cnt FROM users WHERE created_at >= ? GROUP BY day",
+      )
+        .bind(periodStartIso)
+        .all<{ day: string; cnt: number }>(),
+      Promise.all([
+        c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM posts WHERE created_at >= ? AND created_at < ?")
+          .bind(prevStartIso, periodStartIso)
+          .first<{ cnt: number }>(),
+        c.env.DB.prepare(
+          "SELECT COUNT(*) AS cnt FROM comments WHERE created_at >= ? AND created_at < ?",
+        )
+          .bind(prevStartIso, periodStartIso)
+          .first<{ cnt: number }>(),
+        c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM likes WHERE created_at >= ? AND created_at < ?")
+          .bind(prevStartIso, periodStartIso)
+          .first<{ cnt: number }>(),
+        c.env.DB.prepare(
+          "SELECT COUNT(*) AS cnt FROM shares WHERE created_at >= ? AND created_at < ?",
+        )
+          .bind(prevStartIso, periodStartIso)
+          .first<{ cnt: number }>(),
+        c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM users WHERE created_at >= ? AND created_at < ?")
+          .bind(prevStartIso, periodStartIso)
+          .first<{ cnt: number }>(),
+      ]),
+      c.env.DB.prepare(
+        `SELECT substr(created_at, 1, 10) AS day, COUNT(*) AS views, COUNT(DISTINCT session_id) AS visitors
+         FROM analytics_events WHERE created_at >= ? GROUP BY day`,
+      )
+        .bind(periodStartIso)
+        .all<{ day: string; views: number; visitors: number }>()
+        .catch(() => ({ results: [] as { day: string; views: number; visitors: number }[] })),
+      c.env.DB.prepare(
+        `SELECT COUNT(*) AS views, COUNT(DISTINCT session_id) AS visitors
+         FROM analytics_events WHERE created_at >= ? AND created_at < ?`,
+      )
+        .bind(prevStartIso, periodStartIso)
+        .first<{ views: number; visitors: number }>()
+        .catch(() => null),
+      c.env.DB.prepare(
+        `SELECT source, COUNT(*) AS cnt FROM analytics_events WHERE created_at >= ? GROUP BY source ORDER BY cnt DESC`,
+      )
+        .bind(periodStartIso)
+        .all<{ source: string; cnt: number }>()
+        .catch(() => ({ results: [] as { source: string; cnt: number }[] })),
+      c.env.DB.prepare(
+        `SELECT path, COUNT(*) AS views, COUNT(DISTINCT session_id) AS visitors
+         FROM analytics_events WHERE created_at >= ? GROUP BY path ORDER BY views DESC LIMIT 8`,
+      )
+        .bind(periodStartIso)
+        .all<{ path: string; views: number; visitors: number }>()
+        .catch(() => ({ results: [] as { path: string; views: number; visitors: number }[] })),
+      c.env.DB.prepare(
+        `SELECT COALESCE(NULLIF(country, ''), 'Unknown') AS country, COUNT(DISTINCT session_id) AS users, COUNT(*) AS views
+         FROM analytics_events WHERE created_at >= ? GROUP BY country ORDER BY users DESC LIMIT 6`,
+      )
+        .bind(periodStartIso)
+        .all<{ country: string; users: number; views: number }>()
+        .catch(() => ({ results: [] as { country: string; users: number; views: number }[] })),
+      c.env.DB.prepare(
+        `SELECT COALESCE(NULLIF(country, ''), 'Unknown') AS country, COUNT(*) AS users
+         FROM users GROUP BY country ORDER BY users DESC LIMIT 6`,
+      ).all<{ country: string; users: number }>(),
+      c.env.DB.prepare(
+        `SELECT COUNT(DISTINCT session_id) AS cnt FROM analytics_events WHERE created_at >= ?`,
+      )
+        .bind(realtimeCutoffIso)
+        .first<{ cnt: number }>()
+        .catch(() => null),
+    ]);
+
+    const toDayMap = (rows: { day: string; cnt: number }[]) => {
+      const m = new Map<string, number>();
+      for (const r of rows) m.set(r.day, r.cnt);
+      return m;
+    };
+
+    const postsMap = toDayMap(postsDaily.results);
+    const commentsMap = toDayMap(commentsDaily.results);
+    const likesMap = toDayMap(likesDaily.results);
+    const repostsMap = toDayMap(repostsDaily.results);
+    const usersMap = toDayMap(usersDaily.results);
+
+    const edgeTrafficMap = new Map<string, { views: number; visitors: number }>();
+    for (const r of eventsDaily.results) {
+      edgeTrafficMap.set(r.day, { views: r.views, visitors: r.visitors });
+    }
+    const gaDailyMap = new Map<string, { views: number; visitors: number }>();
+    for (const r of ga4Report.daily) {
+      gaDailyMap.set(r.date, { views: r.pageViews, visitors: r.activeUsers });
+    }
+
+    const monthNames = [
+      "Jan",
+      "Feb",
+      "Mar",
+      "Apr",
+      "May",
+      "Jun",
+      "Jul",
+      "Aug",
+      "Sep",
+      "Oct",
+      "Nov",
+      "Dec",
+    ];
+
+    const activitySeries: {
+      date: string;
+      label: string;
+      posts: number;
+      comments: number;
+      engagements: number;
+      newUsers: number;
+      pageViews: number;
+      visitors: number;
+    }[] = [];
+
+    let periodPosts = 0;
+    let periodComments = 0;
+    let periodEngagements = 0;
+    let periodNewUsers = 0;
+    let edgePeriodViews = 0;
+    let edgePeriodVisitors = 0;
+
+    for (let i = 0; i < rangeDays; i += 1) {
+      const d = new Date(periodStart.getTime() + i * 86_400_000);
+      const isoDay = d.toISOString().slice(0, 10);
+      const label = `${monthNames[d.getUTCMonth()] ?? ""} ${String(d.getUTCDate())}`;
+      const pCount = postsMap.get(isoDay) ?? 0;
+      const cCount = commentsMap.get(isoDay) ?? 0;
+      const lCount = likesMap.get(isoDay) ?? 0;
+      const rCount = repostsMap.get(isoDay) ?? 0;
+      const uCount = usersMap.get(isoDay) ?? 0;
+      const engCount = cCount + lCount + rCount;
+
+      const traffic = ga4Report.connected
+        ? (gaDailyMap.get(isoDay) ?? { views: 0, visitors: 0 })
+        : (edgeTrafficMap.get(isoDay) ?? { views: 0, visitors: 0 });
+
+      periodPosts += pCount;
+      periodComments += cCount;
+      periodEngagements += engCount;
+      periodNewUsers += uCount;
+      edgePeriodViews += traffic.views;
+      edgePeriodVisitors += traffic.visitors;
+
+      activitySeries.push({
+        date: isoDay,
+        label,
+        posts: pCount,
+        comments: cCount,
+        engagements: engCount,
+        newUsers: uCount,
+        pageViews: traffic.views,
+        visitors: traffic.visitors,
+      });
+    }
+
+    const calcDeltaPct = (curr: number, prev: number): number => {
+      if (prev <= 0) {
+        return curr > 0 ? 100 : 0;
+      }
+      return Math.round(((curr - prev) / prev) * 100);
+    };
+
+    const [prevPosts, prevComments, prevLikes, prevReposts, prevUsers] = prevCounts;
+    const prevPostsCnt = prevPosts?.cnt ?? 0;
+    const prevEngagementsCnt =
+      (prevComments?.cnt ?? 0) + (prevLikes?.cnt ?? 0) + (prevReposts?.cnt ?? 0);
+    const prevUsersCnt = prevUsers?.cnt ?? 0;
+
+    const activeVisitors = ga4Report.connected ? ga4Report.activeUsers : edgePeriodVisitors;
+    const prevVisitors = ga4Report.connected
+      ? ga4Report.previousActiveUsers
+      : (prevEvents?.visitors ?? 0);
+    const totalPageViews = ga4Report.connected ? ga4Report.pageViews : edgePeriodViews;
+    const prevPageViews = ga4Report.connected
+      ? ga4Report.previousPageViews
+      : (prevEvents?.views ?? 0);
+
+    const palette = ["#fe7096", "#38bdf8", "#2dd4bf", "#b66dff", "#f59e0b"];
+    const rawSources: { source: string; count: number }[] = ga4Report.connected
+      ? ga4Report.sources.map((s) => ({ source: s.source, count: s.sessions }))
+      : eventsSources.results.map((s) => ({ source: s.source, count: s.cnt }));
+
+    const sourceTotal = rawSources.reduce((acc, s) => acc + s.count, 0);
+    const trafficSources = rawSources.map((s, idx) => ({
+      source: s.source,
+      count: s.count,
+      percentage: sourceTotal > 0 ? Math.round((s.count / sourceTotal) * 100) : 0,
+      color: palette[idx % palette.length] ?? "#b66dff",
+    }));
+
+    const topPages = ga4Report.connected
+      ? ga4Report.topPages.map((p) => ({ path: p.path, views: p.views, visitors: p.users }))
+      : eventsPages.results.map((p) => ({ path: p.path, views: p.views, visitors: p.visitors }));
+
+    const countryRows = ga4Report.connected
+      ? ga4Report.topCountries.map((row) => ({ country: row.country, users: row.users }))
+      : eventsCountries.results.length > 0
+        ? eventsCountries.results.map((row) => ({ country: row.country, users: row.users }))
+        : userCountries.results.map((row) => ({ country: row.country, users: row.users }));
+
+    const countryTotal = countryRows.reduce((acc, r) => acc + r.users, 0);
+    const topCountries = countryRows.map((r) => ({
+      country: r.country,
+      users: r.users,
+      sharePct: countryTotal > 0 ? Math.round((r.users / countryTotal) * 100) : 0,
+    }));
+
+    const measurementId = (gaSettingRow?.value ?? c.env.GA4_MEASUREMENT_ID ?? "").trim() || null;
+
+    return c.json({
+      rangeDays,
+      kpis: {
+        postsPeriod: periodPosts,
+        postsDeltaPct: calcDeltaPct(periodPosts, prevPostsCnt),
+        engagementsPeriod: periodEngagements,
+        engagementsDeltaPct: calcDeltaPct(periodEngagements, prevEngagementsCnt),
+        commentsPeriod: periodComments,
+        newUsersPeriod: periodNewUsers,
+        newUsersDeltaPct: calcDeltaPct(periodNewUsers, prevUsersCnt),
+        visitorsPeriod: activeVisitors,
+        visitorsDeltaPct: calcDeltaPct(activeVisitors, prevVisitors),
+        pageViewsPeriod: totalPageViews,
+        pageViewsDeltaPct: calcDeltaPct(totalPageViews, prevPageViews),
+        realtimeUsers: ga4Report.connected
+          ? (ga4Report.realtimeUsers ?? 0)
+          : (realtimeEdge?.cnt ?? 0),
+      },
+      activitySeries,
+      trafficSources,
+      topPages,
+      topCountries,
+      ga4: {
+        measurementId,
+        dataApiConfigured: ga4Report.configured,
+        dataApiConnected: ga4Report.connected,
+        ...(ga4Report.error ? { error: ga4Report.error } : {}),
+        sessions: ga4Report.sessions,
+        engagementRate: ga4Report.engagementRate,
+      },
+    });
+  });
+
+  app.put(
+    "/analytics/config",
+    requireAuth,
+    requireAnyPermission(["platform:admin"]),
+    async (c) => {
+      const authz = c.get("authz")!;
+      const body = (await c.req.json().catch(() => null)) as { measurementId?: unknown } | null;
+      const raw = typeof body?.measurementId === "string" ? body.measurementId.trim() : "";
+
+      if (raw.length > 0 && !/^G-[A-Z0-9]{6,14}$/i.test(raw)) {
+        return c.json(
+          { error: "Invalid GA4 Measurement ID. Expected format like G-XXXXXXXXXX." },
+          400,
+        );
+      }
+
+      const normalized = raw.length > 0 ? raw.toUpperCase() : null;
+      const nowIso = new Date().toISOString();
+
+      if (normalized === null) {
+        await c.env.DB.prepare(
+          "DELETE FROM platform_settings WHERE key = 'ga4_measurement_id'",
+        ).run();
+      } else {
+        await c.env.DB.prepare(
+          "INSERT OR REPLACE INTO platform_settings (key, value, updated_at) VALUES ('ga4_measurement_id', ?, ?)",
+        )
+          .bind(normalized, nowIso)
+          .run();
+      }
+
+      await recordAuditLog(c.env.DB, {
+        actorId: authz.userId,
+        actorUsername: authz.username,
+        action: "platform.analytics_config",
+        targetType: "platform",
+        targetId: null,
+        summary:
+          normalized !== null
+            ? `@${authz.username} configured GA4 Measurement ID ${normalized}`
+            : `@${authz.username} cleared GA4 Measurement ID`,
+      });
+
+      return c.json({ ok: true, measurementId: normalized, updatedAt: nowIso });
     },
   );
 

@@ -24,6 +24,11 @@ export interface WorkerEnv {
   TURNSTILE_SITEKEY?: string;
   TURNSTILE_SECRET?: string;
   TURNSTILE_HOSTNAMES?: string;
+  /** Optional Google Analytics 4 (GA4) Measurement ID & Data API service account secrets. */
+  GA4_MEASUREMENT_ID?: string;
+  GA4_PROPERTY_ID?: string;
+  GA4_CLIENT_EMAIL?: string;
+  GA4_PRIVATE_KEY?: string;
 }
 
 /** Verified JWT payload stored on request context after cookie verification. */
