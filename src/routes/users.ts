@@ -504,6 +504,7 @@ export function createUserRoutes(): Hono<AppBindings> {
     const isOwner = viewerId === user.id;
     const [
       repostsRes,
+      quoteRepostsRes,
       replyRepostsRes,
       repliesRes,
       likesRes,
@@ -515,6 +516,11 @@ export function createUserRoutes(): Hono<AppBindings> {
       muteOutRow,
     ] = await Promise.all([
       c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM shares WHERE user_id = ?")
+        .bind(user.id)
+        .first<{ cnt: number }>(),
+      c.env.DB.prepare(
+        "SELECT COUNT(*) AS cnt FROM posts WHERE author_id = ? AND (quoted_post_id IS NOT NULL OR quoted_comment_id IS NOT NULL)",
+      )
         .bind(user.id)
         .first<{ cnt: number }>(),
       c.env.DB.prepare("SELECT COUNT(*) AS cnt FROM comment_reposts WHERE user_id = ?")
@@ -564,7 +570,8 @@ export function createUserRoutes(): Hono<AppBindings> {
     return c.json({
       user: toPublicUser(user, viewerId !== null ? followRow !== null : undefined, {
         includePrivateEmail: isOwner,
-        repostsCount: (repostsRes?.cnt ?? 0) + (replyRepostsRes?.cnt ?? 0),
+        repostsCount:
+          (repostsRes?.cnt ?? 0) + (quoteRepostsRes?.cnt ?? 0) + (replyRepostsRes?.cnt ?? 0),
         repliesCount: repliesRes?.cnt ?? 0,
         ...(isOwner
           ? {
@@ -661,27 +668,42 @@ export function createUserRoutes(): Hono<AppBindings> {
       return c.json({ error: "User not found." }, 404);
     }
 
+    // Combine plain reposts (`shares`) and user-authored quote reposts (`posts` with a quoted target)
+    // in a single reverse-chronological, cursor-paginated feed.
     let sql = `
-      SELECT p.id, p.author_id, u.username AS author_username, u.display_name AS author_display_name,
-             u.avatar_url AS author_avatar_url, u.is_verified AS author_is_verified,
-             p.content, p.image_url, p.likes_count, p.comments_count, p.shares_count,
-             p.quoted_post_id, p.quoted_comment_id, p.created_at,
-             s.created_at AS reposted_at
-      FROM shares s
-      INNER JOIN posts p ON p.id = s.post_id
-      INNER JOIN users u ON u.id = p.author_id
-      WHERE s.user_id = ?`;
-    const binds: unknown[] = [user.id];
+      SELECT * FROM (
+        SELECT p.id, p.author_id, u.username AS author_username, u.display_name AS author_display_name,
+               u.avatar_url AS author_avatar_url, u.is_verified AS author_is_verified,
+               p.content, p.image_url, p.likes_count, p.comments_count, p.shares_count,
+               p.quoted_post_id, p.quoted_comment_id, p.created_at,
+               s.created_at AS reposted_at,
+               'repost' AS repost_kind
+        FROM shares s
+        INNER JOIN posts p ON p.id = s.post_id
+        INNER JOIN users u ON u.id = p.author_id
+        WHERE s.user_id = ?
+        UNION ALL
+        SELECT p.id, p.author_id, u.username AS author_username, u.display_name AS author_display_name,
+               u.avatar_url AS author_avatar_url, u.is_verified AS author_is_verified,
+               p.content, p.image_url, p.likes_count, p.comments_count, p.shares_count,
+               p.quoted_post_id, p.quoted_comment_id, p.created_at,
+               p.created_at AS reposted_at,
+               'quote' AS repost_kind
+        FROM posts p
+        INNER JOIN users u ON u.id = p.author_id
+        WHERE p.author_id = ? AND (p.quoted_post_id IS NOT NULL OR p.quoted_comment_id IS NOT NULL)
+      ) combined`;
+    const binds: unknown[] = [user.id, user.id];
     if (cursor !== null) {
-      sql += " AND (s.created_at < ? OR (s.created_at = ? AND p.id < ?))";
+      sql += " WHERE (combined.reposted_at < ? OR (combined.reposted_at = ? AND combined.id < ?))";
       binds.push(cursor.createdAt, cursor.createdAt, cursor.id);
     }
-    sql += " ORDER BY s.created_at DESC, p.id DESC LIMIT ?";
+    sql += " ORDER BY combined.reposted_at DESC, combined.id DESC LIMIT ?";
     binds.push(limit + 1);
 
     const rowsRes = await c.env.DB.prepare(sql)
       .bind(...binds)
-      .all<PostJoinedRow & { reposted_at: string }>();
+      .all<PostJoinedRow & { reposted_at: string; repost_kind: "repost" | "quote" }>();
     const hasMore = rowsRes.results.length > limit;
     const page = hasMore ? rowsRes.results.slice(0, limit) : rowsRes.results;
     const [eng, quotedMap] = await Promise.all([
@@ -696,6 +718,7 @@ export function createUserRoutes(): Hono<AppBindings> {
 
     return c.json({
       reposts: page.map((row) => ({
+        kind: row.repost_kind,
         repostedAt: row.reposted_at,
         repostedByUsername: user.username,
         repostedByDisplayName: user.display_name,
