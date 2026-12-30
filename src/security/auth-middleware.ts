@@ -110,9 +110,9 @@ export const requireAuth: MiddlewareHandler<AppBindings> = async (c, next) => {
     return c.json({ error: "Authentication required." }, 401);
   }
 
-  const account = await c.env.DB.prepare("SELECT id, suspended FROM users WHERE id = ?")
+  const account = await c.env.DB.prepare("SELECT id, suspended, is_verified FROM users WHERE id = ?")
     .bind(verified.id)
-    .first<{ id: string; suspended: number }>();
+    .first<{ id: string; suspended: number; is_verified: number }>();
 
   if (account === null) {
     clearAuthCookies(c);
@@ -123,7 +123,7 @@ export const requireAuth: MiddlewareHandler<AppBindings> = async (c, next) => {
     return c.json({ error: "This account has been suspended." }, 403);
   }
 
-  c.set("authUser", verified);
+  c.set("authUser", { ...verified, isVerified: account.is_verified === 1 });
   await next();
 };
 
@@ -152,18 +152,24 @@ export function requireAnyPermission(
   };
 }
 
+export interface RateLimitCheckResult {
+  allowed: boolean;
+  limit: number;
+  remaining: number;
+  retryAfterSeconds: number;
+}
+
 /**
- * Lightweight D1-backed fixed-window rate limiter for auth, OTP, and write endpoints
- * so abuse limits persist across Workers isolates globally.
+ * Detailed D1-backed fixed-window rate limiter returning remaining quota and retry-after seconds.
  * Pass `subjectKey` (e.g. authenticated user ID) for per-user write limits; defaults to client IP.
  */
-export async function enforceRateLimit(
+export async function enforceRateLimitDetailed(
   c: Context<AppBindings>,
   scope: string,
   maxRequests: number,
   windowSeconds = 60,
   subjectKey?: string,
-): Promise<boolean> {
+): Promise<RateLimitCheckResult> {
   const subject =
     subjectKey ?? c.req.header("cf-connecting-ip") ?? c.req.header("x-forwarded-for") ?? "unknown";
   const bucketKey = `${scope}:${subject}`;
@@ -196,17 +202,48 @@ export async function enforceRateLimit(
     )
       .bind(bucketKey, nowSec + windowSeconds)
       .run();
-    return true;
+    return {
+      allowed: true,
+      limit: maxRequests,
+      remaining: Math.max(0, maxRequests - 1),
+      retryAfterSeconds: windowSeconds,
+    };
   }
 
+  const retryAfterSeconds = Math.max(1, existing.reset_at - nowSec);
   if (existing.count >= maxRequests) {
-    return false;
+    return {
+      allowed: false,
+      limit: maxRequests,
+      remaining: 0,
+      retryAfterSeconds,
+    };
   }
 
   await c.env.DB.prepare("UPDATE rate_limits SET count = count + 1 WHERE bucket_key = ?")
     .bind(bucketKey)
     .run();
-  return true;
+  return {
+    allowed: true,
+    limit: maxRequests,
+    remaining: Math.max(0, maxRequests - (existing.count + 1)),
+    retryAfterSeconds,
+  };
+}
+
+/**
+ * Lightweight D1-backed fixed-window rate limiter for auth, OTP, and write endpoints
+ * so abuse limits persist across Workers isolates globally.
+ */
+export async function enforceRateLimit(
+  c: Context<AppBindings>,
+  scope: string,
+  maxRequests: number,
+  windowSeconds = 60,
+  subjectKey?: string,
+): Promise<boolean> {
+  const result = await enforceRateLimitDetailed(c, scope, maxRequests, windowSeconds, subjectKey);
+  return result.allowed;
 }
 
 /** Records an administrative or moderation action in the D1 `audit_logs` table. */

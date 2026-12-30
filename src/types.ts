@@ -30,6 +30,8 @@ export interface WorkerEnv {
 export interface AuthUser {
   id: string;
   username: string;
+  /** Live verification status loaded from D1 in `requireAuth`. */
+  isVerified?: boolean;
 }
 
 /** Compact role descriptor returned on user payloads. */

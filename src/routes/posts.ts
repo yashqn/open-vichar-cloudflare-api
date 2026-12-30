@@ -15,12 +15,12 @@ import {
 } from "../db/queries.js";
 import { isBlockedBetween, loadViewerSafety } from "../db/safety.js";
 import {
-  enforceRateLimit,
   optionalAuth,
   recordAuditLog,
   requireAuth,
   resolveUserAuthorization,
 } from "../security/auth-middleware.js";
+import { enforceWriteQuota } from "../security/write-limits.js";
 import { generateId } from "../security/crypto.js";
 import { hasPermission } from "../security/permissions.js";
 import {
@@ -58,10 +58,6 @@ export function createPostRoutes(): Hono<AppBindings> {
 
   app.post("/", requireAuth, async (c) => {
     const authUser = c.get("authUser")!;
-    if (!(await enforceRateLimit(c, "write:post", 15, 600, authUser.id))) {
-      return c.json({ error: "You are posting too quickly. Please wait a few minutes and try again." }, 429);
-    }
-
     const body: unknown = await c.req.json().catch(() => null);
     const parsed = createPostBodySchema.safeParse(body);
     if (!parsed.success) {
@@ -71,10 +67,16 @@ export function createPostRoutes(): Hono<AppBindings> {
       );
     }
 
-    const postId = generateId();
-    const nowIso = new Date().toISOString();
     const quotedPostId = parsed.data.quotedPostId ?? null;
     const quotedCommentId = parsed.data.quotedCommentId ?? null;
+    const isQuoteRepost = quotedPostId !== null || quotedCommentId !== null;
+    const limitRes = await enforceWriteQuota(c, isQuoteRepost ? "repost" : "post");
+    if (limitRes !== null) {
+      return limitRes;
+    }
+
+    const postId = generateId();
+    const nowIso = new Date().toISOString();
 
     let quotedAuthorId: string | null = null;
     let quotedTargetSnippet: string | null = null;
@@ -225,9 +227,6 @@ export function createPostRoutes(): Hono<AppBindings> {
   app.post("/:id/like", requireAuth, async (c) => {
     const postId = c.req.param("id") ?? "";
     const authUser = c.get("authUser")!;
-    if (!(await enforceRateLimit(c, "write:engage", 120, 300, authUser.id))) {
-      return c.json({ error: "Too many actions in a short time. Please slow down." }, 429);
-    }
     const postRow = await c.env.DB.prepare("SELECT id, author_id, content FROM posts WHERE id = ?")
       .bind(postId)
       .first<{ id: string; author_id: string; content: string }>();
@@ -238,22 +237,33 @@ export function createPostRoutes(): Hono<AppBindings> {
       return c.json({ error: "You cannot interact with this account." }, 403);
     }
 
-    const res = await c.env.DB.prepare(
-      "INSERT OR IGNORE INTO likes (post_id, user_id, created_at) VALUES (?, ?, ?)",
+    const alreadyLiked = await c.env.DB.prepare(
+      "SELECT 1 FROM likes WHERE post_id = ? AND user_id = ?",
     )
-      .bind(postId, authUser.id, new Date().toISOString())
-      .run();
-    if ((res.meta.changes ?? 0) > 0) {
-      await c.env.DB.prepare("UPDATE posts SET likes_count = likes_count + 1 WHERE id = ?")
-        .bind(postId)
+      .bind(postId, authUser.id)
+      .first();
+    if (alreadyLiked === null) {
+      const limitRes = await enforceWriteQuota(c, "like");
+      if (limitRes !== null) {
+        return limitRes;
+      }
+      const res = await c.env.DB.prepare(
+        "INSERT OR IGNORE INTO likes (post_id, user_id, created_at) VALUES (?, ?, ?)",
+      )
+        .bind(postId, authUser.id, new Date().toISOString())
         .run();
-      await createNotification(c.env.DB, {
-        recipientId: postRow.author_id,
-        actorId: authUser.id,
-        type: "like",
-        postId,
-        postSnippet: postRow.content,
-      });
+      if ((res.meta.changes ?? 0) > 0) {
+        await c.env.DB.prepare("UPDATE posts SET likes_count = likes_count + 1 WHERE id = ?")
+          .bind(postId)
+          .run();
+        await createNotification(c.env.DB, {
+          recipientId: postRow.author_id,
+          actorId: authUser.id,
+          type: "like",
+          postId,
+          postSnippet: postRow.content,
+        });
+      }
     }
 
     const post = await loadHydratedPost(c.env.DB, postId, authUser.id);
@@ -282,9 +292,6 @@ export function createPostRoutes(): Hono<AppBindings> {
   const handleRepost = async (c: Context<AppBindings>) => {
     const postId = c.req.param("id") ?? "";
     const authUser = c.get("authUser")!;
-    if (!(await enforceRateLimit(c, "write:engage", 120, 300, authUser.id))) {
-      return c.json({ error: "Too many actions in a short time. Please slow down." }, 429);
-    }
     const postRow = await c.env.DB.prepare("SELECT id, author_id, content FROM posts WHERE id = ?")
       .bind(postId)
       .first<{ id: string; author_id: string; content: string }>();
@@ -294,22 +301,33 @@ export function createPostRoutes(): Hono<AppBindings> {
     if (await isBlockedBetween(c.env.DB, authUser.id, postRow.author_id)) {
       return c.json({ error: "You cannot interact with this account." }, 403);
     }
-    const res = await c.env.DB.prepare(
-      "INSERT OR IGNORE INTO shares (post_id, user_id, created_at) VALUES (?, ?, ?)",
+    const alreadyReposted = await c.env.DB.prepare(
+      "SELECT 1 FROM shares WHERE post_id = ? AND user_id = ?",
     )
-      .bind(postId, authUser.id, new Date().toISOString())
-      .run();
-    if ((res.meta.changes ?? 0) > 0) {
-      await c.env.DB.prepare("UPDATE posts SET shares_count = shares_count + 1 WHERE id = ?")
-        .bind(postId)
+      .bind(postId, authUser.id)
+      .first();
+    if (alreadyReposted === null) {
+      const limitRes = await enforceWriteQuota(c, "repost");
+      if (limitRes !== null) {
+        return limitRes;
+      }
+      const res = await c.env.DB.prepare(
+        "INSERT OR IGNORE INTO shares (post_id, user_id, created_at) VALUES (?, ?, ?)",
+      )
+        .bind(postId, authUser.id, new Date().toISOString())
         .run();
-      await createNotification(c.env.DB, {
-        recipientId: postRow.author_id,
-        actorId: authUser.id,
-        type: "repost",
-        postId,
-        postSnippet: postRow.content,
-      });
+      if ((res.meta.changes ?? 0) > 0) {
+        await c.env.DB.prepare("UPDATE posts SET shares_count = shares_count + 1 WHERE id = ?")
+          .bind(postId)
+          .run();
+        await createNotification(c.env.DB, {
+          recipientId: postRow.author_id,
+          actorId: authUser.id,
+          type: "repost",
+          postId,
+          postSnippet: postRow.content,
+        });
+      }
     }
     const post = await loadHydratedPost(c.env.DB, postId, authUser.id);
     return c.json({ post });
@@ -346,11 +364,22 @@ export function createPostRoutes(): Hono<AppBindings> {
     if (exists === null) {
       return c.json({ error: "Post not found." }, 404);
     }
-    await c.env.DB.prepare(
-      "INSERT OR IGNORE INTO bookmarks (post_id, user_id, created_at) VALUES (?, ?, ?)",
+    const alreadyBookmarked = await c.env.DB.prepare(
+      "SELECT 1 FROM bookmarks WHERE post_id = ? AND user_id = ?",
     )
-      .bind(postId, authUser.id, new Date().toISOString())
-      .run();
+      .bind(postId, authUser.id)
+      .first();
+    if (alreadyBookmarked === null) {
+      const limitRes = await enforceWriteQuota(c, "bookmark");
+      if (limitRes !== null) {
+        return limitRes;
+      }
+      await c.env.DB.prepare(
+        "INSERT OR IGNORE INTO bookmarks (post_id, user_id, created_at) VALUES (?, ?, ?)",
+      )
+        .bind(postId, authUser.id, new Date().toISOString())
+        .run();
+    }
     const post = await loadHydratedPost(c.env.DB, postId, authUser.id);
     return c.json({ post });
   });
@@ -455,9 +484,6 @@ export function createPostRoutes(): Hono<AppBindings> {
   app.post("/:id/comments", requireAuth, async (c) => {
     const postId = c.req.param("id") ?? "";
     const authUser = c.get("authUser")!;
-    if (!(await enforceRateLimit(c, "write:comment", 30, 600, authUser.id))) {
-      return c.json({ error: "You are replying too quickly. Please wait a few minutes and try again." }, 429);
-    }
     const body: unknown = await c.req.json().catch(() => null);
     const parsed = createCommentBodySchema.safeParse(body);
     if (!parsed.success) {
@@ -475,6 +501,11 @@ export function createPostRoutes(): Hono<AppBindings> {
     }
     if (await isBlockedBetween(c.env.DB, authUser.id, postRow.author_id)) {
       return c.json({ error: "You cannot reply to this account." }, 403);
+    }
+
+    const limitRes = await enforceWriteQuota(c, "comment");
+    if (limitRes !== null) {
+      return limitRes;
     }
 
     let parentCommentId: string | null = null;
@@ -675,15 +706,34 @@ export function createPostRoutes(): Hono<AppBindings> {
     const postId = c.req.param("id") ?? "";
     const commentId = c.req.param("commentId") ?? "";
     const authUser = c.get("authUser")!;
-    const res = await c.env.DB.prepare(
-      "INSERT OR IGNORE INTO comment_likes (comment_id, user_id, created_at) VALUES (?, ?, ?)",
+    const exists = await c.env.DB.prepare(
+      "SELECT id FROM comments WHERE id = ? AND post_id = ?",
     )
-      .bind(commentId, authUser.id, new Date().toISOString())
-      .run();
-    if ((res.meta.changes ?? 0) > 0) {
-      await c.env.DB.prepare("UPDATE comments SET likes_count = likes_count + 1 WHERE id = ?")
-        .bind(commentId)
+      .bind(commentId, postId)
+      .first();
+    if (exists === null) {
+      return c.json({ error: "Reply not found." }, 404);
+    }
+    const alreadyLiked = await c.env.DB.prepare(
+      "SELECT 1 FROM comment_likes WHERE comment_id = ? AND user_id = ?",
+    )
+      .bind(commentId, authUser.id)
+      .first();
+    if (alreadyLiked === null) {
+      const limitRes = await enforceWriteQuota(c, "like");
+      if (limitRes !== null) {
+        return limitRes;
+      }
+      const res = await c.env.DB.prepare(
+        "INSERT OR IGNORE INTO comment_likes (comment_id, user_id, created_at) VALUES (?, ?, ?)",
+      )
+        .bind(commentId, authUser.id, new Date().toISOString())
         .run();
+      if ((res.meta.changes ?? 0) > 0) {
+        await c.env.DB.prepare("UPDATE comments SET likes_count = likes_count + 1 WHERE id = ?")
+          .bind(commentId)
+          .run();
+      }
     }
     const hydrated = await loadSingleHydratedComment(c.env.DB, postId, commentId, authUser.id);
     if (hydrated === null) {
@@ -726,23 +776,34 @@ export function createPostRoutes(): Hono<AppBindings> {
     if (target === null) {
       return c.json({ error: "Reply not found." }, 404);
     }
-    const res = await c.env.DB.prepare(
-      "INSERT OR IGNORE INTO comment_reposts (comment_id, user_id, created_at) VALUES (?, ?, ?)",
+    const alreadyReposted = await c.env.DB.prepare(
+      "SELECT 1 FROM comment_reposts WHERE comment_id = ? AND user_id = ?",
     )
-      .bind(commentId, authUser.id, new Date().toISOString())
-      .run();
-    if ((res.meta.changes ?? 0) > 0) {
-      await c.env.DB.prepare("UPDATE comments SET shares_count = shares_count + 1 WHERE id = ?")
-        .bind(commentId)
+      .bind(commentId, authUser.id)
+      .first();
+    if (alreadyReposted === null) {
+      const limitRes = await enforceWriteQuota(c, "repost");
+      if (limitRes !== null) {
+        return limitRes;
+      }
+      const res = await c.env.DB.prepare(
+        "INSERT OR IGNORE INTO comment_reposts (comment_id, user_id, created_at) VALUES (?, ?, ?)",
+      )
+        .bind(commentId, authUser.id, new Date().toISOString())
         .run();
-      await createNotification(c.env.DB, {
-        recipientId: target.author_id,
-        actorId: authUser.id,
-        type: "repost",
-        postId,
-        commentId,
-        commentSnippet: target.content,
-      });
+      if ((res.meta.changes ?? 0) > 0) {
+        await c.env.DB.prepare("UPDATE comments SET shares_count = shares_count + 1 WHERE id = ?")
+          .bind(commentId)
+          .run();
+        await createNotification(c.env.DB, {
+          recipientId: target.author_id,
+          actorId: authUser.id,
+          type: "repost",
+          postId,
+          commentId,
+          commentSnippet: target.content,
+        });
+      }
     }
     const hydrated = await loadSingleHydratedComment(c.env.DB, postId, commentId, authUser.id);
     if (hydrated === null) {
@@ -800,11 +861,22 @@ export function createPostRoutes(): Hono<AppBindings> {
     if (exists === null) {
       return c.json({ error: "Reply not found." }, 404);
     }
-    await c.env.DB.prepare(
-      "INSERT OR IGNORE INTO comment_bookmarks (comment_id, user_id, created_at) VALUES (?, ?, ?)",
+    const alreadyBookmarked = await c.env.DB.prepare(
+      "SELECT 1 FROM comment_bookmarks WHERE comment_id = ? AND user_id = ?",
     )
-      .bind(commentId, authUser.id, new Date().toISOString())
-      .run();
+      .bind(commentId, authUser.id)
+      .first();
+    if (alreadyBookmarked === null) {
+      const limitRes = await enforceWriteQuota(c, "bookmark");
+      if (limitRes !== null) {
+        return limitRes;
+      }
+      await c.env.DB.prepare(
+        "INSERT OR IGNORE INTO comment_bookmarks (comment_id, user_id, created_at) VALUES (?, ?, ?)",
+      )
+        .bind(commentId, authUser.id, new Date().toISOString())
+        .run();
+    }
     const hydrated = await loadSingleHydratedComment(c.env.DB, postId, commentId, authUser.id);
     if (hydrated === null) {
       return c.json({ error: "Reply not found." }, 404);
